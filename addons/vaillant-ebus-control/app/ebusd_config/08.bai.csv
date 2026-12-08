@@ -1,0 +1,11 @@
+type,circuit,level,name,comment,qq,zz,pbsb,id,*name,part,type,divisor/values,unit,comment
+# Passive BAI HW7401 profile, adapted from eBUS/ebus.github.io en/vaillant/bai.308523.inc.
+# GPL-3.0. See docs/LICENSES.md for source provenance and attribution.
+u,bai,,FlowTempDesired,d.05 flow/return setpoint: Flow temperature target value or return target value when return regulation is set,,08,b509,0d3900,value,,D2C,,°C,temperature
+u,bai,,WP,d.10 Central heating pump: internal heating pump,,08,b509,0d4400,value,,UCH,0=off;1=on,,
+u,bai,,FlowTemp,d.40 TFT_DK: flow temperature,,08,b509,0d1800,temp,,D2C,,°C,temperature,sensor,,UCH,0=ok;85=circuit;170=cutoff,,sensor status
+u,bai,,ReturnTemp,d.41 Temp heating return: return temperature,,08,b509,0d9800,temp,,D2C,,°C,temperature,tempmirror,,UIN,,°C,,sensor,,UCH,0=ok;85=circuit;170=cutoff,,sensor status
+u,bai,,RemainingBoilerblocktime,d.67 Remaining burner block time: Remaining burner anti cycling time,,08,b509,0d3800,value,,UCH,,min,minutes
+u,bai,,Flame,Flame,,08,b509,0d0500,value,,UCH,240=off;15=on,,
+u,bai,,ModulationDesired,Modulationsetpoint_DK,,08,b509,0d2e00,value,,SIN,10,%,Modulation set point
+u,bai,,Statenumber,Statenumber_DK: status number,,08,b509,0dab00,value,,UCH,,,

@@ -18,9 +18,13 @@
 5. Start the app and use **Open Web UI** (Home Assistant Ingress). Check MQTT connectivity and the monitor-only status. The UI's climate settings are simulations, not real boiler settings.
 6. Confirm that your existing thermostat and ebusd setup continue operating normally. Keep the old ebusd add-on and this new app from sharing the same physical adapter.
 
-## Optional passive bus connection (later, separately planned)
+## Optional passive bus connection (0.2.1; field validation pending)
 
-If you intentionally wish the new bundled ebusd to own your adapter, first stop the existing ebusd owner. Configure the exact enhanced TCP adapter address on the local Home Assistant system; **never commit it to GitHub**. Only one process may use the adapter. The app runs the bundled ebusd with strict `--readonly` (no active bus scan); without active polling some diagnostic fields might be unavailable. A cache value is not guaranteed current.
+Only attempt this after backing up the known working ebusd configuration. Stop the original ebusd add-on and turn off its automatic restart/watchdog so that **only one** process accesses the adapter. Configure `enable_bus: true` and your enhanced TCP adapter address in local Home Assistant settings (for example `enh:192.0.2.10:9999`, documentation-only address). **Never commit the actual address to GitHub**.
+
+The bundled ebusd validates its local BAI HW7401 decoder before opening the adapter. It runs with `--readonly`, no active scan, `--pollinterval=0` and `--localhost`. Some diagnostics may stay unavailable until other devices exchange matching frames. A cached value is not proof of a fresh physical measurement. Check logs for decoder validation, connection state and actual recognized BAI traffic; MQTT connected by itself does not prove boiler data.
+
+The 0.2.1 path passed an isolated enhanced-adapter simulation, **not** a real heating-system test. Leave the existing physical thermostat installed and do not rely on the add-on for heat or safety functions.
 
 ## Rollback
 
@@ -28,7 +32,7 @@ Stop the new monitor app. If you had intentionally transferred adapter ownership
 
 ## Known limitations
 
-- CI validates a disposable broker and mocked Supervisor only; actual HA OS acceptance testing is outstanding.
+- Basic Ingress operation has been observed on an HA installation, but 0.2.1's real adapter/boiler monitoring and decoder compatibility remain unverified; CI uses a disposable broker, mocked Supervisor and simulated adapter.
 - The UI has a separate offline HTML preview, which displays demonstration values, not live device telemetry.
 - No physical control API, native eBUS writes or general command shell exists.
 - Building the image from source may take time and require significant CPU/memory.

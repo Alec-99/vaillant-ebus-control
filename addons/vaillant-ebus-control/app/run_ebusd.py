@@ -6,19 +6,24 @@ No adapter is touched by default. Even with enable_bus=true, ebusd receives
 from __future__ import annotations
 import logging
 import os
+from pathlib import Path
+import subprocess
 import time
 from vaillant_control.settings import load_settings
 from vaillant_control.supervisor import mqtt_broker
 
 
+EBUSD = "/usr/local/bin/ebusd"
+CONFIG_DIR = Path(__file__).parent / "ebusd_config"
+
+
 def build_args(settings, broker):
     if not settings.enable_bus:
         return None
-    args = ["/usr/local/bin/ebusd", "--foreground", "--readonly", "--updatecheck=off",
-            f"--device={settings.network_device}", f"--pollinterval={settings.poll_interval}",
+    args = [EBUSD, "--foreground", "--readonly", "--localhost", "--updatecheck=off",
+            f"--device={settings.network_device}", f"--configpath={CONFIG_DIR}", "--pollinterval=0",
             "--mqtttopic=ebusd", "--mqttjson"]
-    # Strict --readonly is incompatible with --scanconfig in ebusd 26.1.
-    # Validation in Settings disallows scanconfig; never add it to these args.
+    # The static BAI profile needs neither device identification nor polling.
     if broker:
         args += [f"--mqtthost={broker.host}", f"--mqttport={broker.port}"]
         if broker.username:
@@ -28,13 +33,45 @@ def build_args(settings, broker):
     return args
 
 
+def check_decoder_config(env):
+    profile = CONFIG_DIR / "08.bai.csv"
+    if not profile.is_file() or profile.stat().st_size == 0:
+        raise ValueError(f"Missing or empty BAI decoder file {profile}")
+    # The daemon's normal startup continues even if local CSV parsing fails.
+    # --checkconfig exits after parsing, before opening any device.
+    result = subprocess.run(
+        [EBUSD, "--checkconfig", "--readonly", "--pollinterval=0", f"--configpath={CONFIG_DIR}"],
+        env=env, timeout=10, check=False,
+    )
+    if result.returncode:
+        raise ValueError(f"ebusd rejected BAI decoder configuration in {CONFIG_DIR}")
+
+
+def idle():
+    while True:
+        time.sleep(60)
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    settings = load_settings()
+    try:
+        settings = load_settings()
+    except (OSError, ValueError) as exc:
+        logging.error("Bus monitoring disabled until add-on restart: invalid options (%s)", type(exc).__name__)
+        idle()
+        return
     if not settings.enable_bus:
         logging.warning("Bus connection DISABLED: enable_bus=false. No adapter access.")
-        while True:
-            time.sleep(60)
+        idle()
+        return
+    # ebusd parses EBUSD_* environment variables as additional CLI options.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("EBUSD_")}
+    try:
+        check_decoder_config(env)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        logging.error("Bus monitoring disabled until add-on restart: %s", exc)
+        idle()
+        return
     try:
         broker = mqtt_broker()
     except (OSError, KeyError, ValueError, RuntimeError) as exc:
@@ -43,7 +80,7 @@ def main():
     args = build_args(settings, broker)
     # Credentials are command arguments; NEVER log args or child environment.
     logging.warning("Starting ebusd in STRICT --readonly monitor mode")
-    os.execv(args[0], args)
+    os.execve(args[0], args, env)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # Vaillant eBUS Monitor for Home Assistant
 
-> **Experimental, monitor-only Home Assistant app (v0.2.0).** No physical heating commands. Not yet validated on a production Home Assistant OS / Vaillant installation.
+> **Experimental, monitor-only Home Assistant app (v0.2.1).** No physical heating commands. Not yet validated on a production Home Assistant OS / Vaillant installation.
 
 An open-source Home Assistant add-on for reading cached diagnostics from Vaillant eBUS heating systems, viewing allowed MQTT status messages and exploring simulated thermostat and heating-curve strategies.
 
@@ -17,7 +17,7 @@ An open-source Home Assistant add-on for reading cached diagnostics from Vaillan
 
 ## Safety first
 
-| Capability | v0.2.0 |
+| Capability | v0.2.1 |
 | --- | --- |
 | View MQTT diagnostic status through Ingress | Yes, if broker available |
 | Run heating-curve simulations | Yes, **demo only** |
@@ -30,6 +30,10 @@ An open-source Home Assistant add-on for reading cached diagnostics from Vaillan
 **Default: `enable_bus: false`.** Installing with defaults does not connect to any eBUS adapter. It still communicates with the Home Assistant MQTT broker, publishes simulated statuses / discovery and can persist simulated setpoints. To connect an adapter later, ensure your previous ebusd instance is stopped first; never connect two instances to the same physical adapter. Continue using your existing thermostat.
 
 Cached measurements may be **old**: the original eBUS telegram timestamp is not available, and quality is intentionally marked `cache_unverified`. The add-on must not be used to make safety-critical or autonomous boiler decisions.
+
+## Passive monitoring update (0.2.1)
+
+This release repairs the bundled ebusd startup when the bus is explicitly enabled. A pinned, locally bundled Vaillant BAI HW7401 passive decoder is validated before connecting to the adapter. Daemon polling is disabled and `--readonly` stays mandatory. Decoder data may remain unavailable until another participant sends matching telegrams; no active device identification is performed. **Only a simulated adapter was used to validate this correction.** See the [installation and rollback instructions](docs/INSTALLATION.md) before switching from an existing ebusd installation.
 
 ## Installation
 

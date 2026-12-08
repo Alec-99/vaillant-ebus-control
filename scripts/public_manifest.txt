@@ -13,6 +13,7 @@ addons/vaillant-ebus-control/DOCS.md
 addons/vaillant-ebus-control/Dockerfile
 addons/vaillant-ebus-control/app/main.py
 addons/vaillant-ebus-control/app/run_ebusd.py
+addons/vaillant-ebus-control/app/ebusd_config/08.bai.csv
 addons/vaillant-ebus-control/app/vaillant_control/__init__.py
 addons/vaillant-ebus-control/app/vaillant_control/algorithm.py
 addons/vaillant-ebus-control/app/vaillant_control/ebusd_client.py
@@ -25,6 +26,7 @@ addons/vaillant-ebus-control/app/web_server.py
 addons/vaillant-ebus-control/config.yaml
 addons/vaillant-ebus-control/rootfs/etc/s6-overlay/s6-rc.d/ebusd/dependencies.d/base
 addons/vaillant-ebus-control/rootfs/etc/s6-overlay/s6-rc.d/ebusd/run
+addons/vaillant-ebus-control/rootfs/etc/s6-overlay/s6-rc.d/ebusd/finish
 addons/vaillant-ebus-control/rootfs/etc/s6-overlay/s6-rc.d/ebusd/type
 addons/vaillant-ebus-control/rootfs/etc/s6-overlay/s6-rc.d/vaillant-controller/dependencies.d/ebusd
 addons/vaillant-ebus-control/rootfs/etc/s6-overlay/s6-rc.d/vaillant-controller/run

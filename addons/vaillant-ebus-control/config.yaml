@@ -1,5 +1,5 @@
 name: "Vaillant eBUS Control (monitor-only)"
-version: "0.2.0"
+version: "0.2.1"
 slug: "vaillant_ebus_control"
 description: "Pinned ebusd and MQTT-first virtual thermostat prototype; no boiler writes"
 url: "https://github.com/Alec-99/vaillant-ebus-control"
