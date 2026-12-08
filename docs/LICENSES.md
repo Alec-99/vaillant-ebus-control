@@ -7,6 +7,7 @@ Unless otherwise noted, the original Vaillant eBUS Monitor add-on, UI, test and 
 ## Separate third-party components
 
 - [ebusd](https://github.com/john30/ebusd), by its own authors, is licensed under **GPL-3.0**. This add-on compiles a version pinned in [build/ebusd-source.lock](../build/ebusd-source.lock) from a [public source fork](https://github.com/Alec-99/ebusd). The Docker build preserves the original ebusd LICENSE at `/usr/share/licenses/ebusd/LICENSE`. This project does not claim original authorship of ebusd.
+- The bundled `addons/vaillant-ebus-control/app/ebusd_config/08.bai.csv` is an adapted passive Vaillant BAI decoder from the [GPLv3 ebusd configuration source](https://github.com/john30/ebusd-configuration/tree/a6c2904f999d4139b6dffc6931cb7758d510721f). It is derived from the [published BAI HW7401 definitions](https://github.com/eBUS/ebus.github.io/blob/8f6e45a67c9e02ffb21be0479d2c71dddf4f1143/en/vaillant/bai.308523.inc). The conversion narrows the rows to eight monitor-only passive fields and adapts the message direction; the original copyright and GPL terms remain applicable.
 - [Home Assistant base images](https://github.com/home-assistant) have their respective upstream licenses.
 - [paho-mqtt](https://github.com/eclipse-paho/paho.mqtt.python) and other build/runtime dependencies remain under their respective licenses. Consult the upstream package notices when redistributing full container images.
 - Vaillant and Home Assistant are trademarks of their respective owners. No manufacturer endorsement or official integration is claimed.

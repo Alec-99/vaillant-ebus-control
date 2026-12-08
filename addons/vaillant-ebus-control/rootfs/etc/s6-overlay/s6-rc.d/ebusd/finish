@@ -1,0 +1,6 @@
+#!/bin/sh
+if [ "$1" -ne 0 ]; then
+    echo "ebusd exited (status $1, signal $2). Bus monitoring is stopped until add-on restart." >&2
+    # s6-supervise leaves the service down when its finish script exits 125.
+    exit 125
+fi

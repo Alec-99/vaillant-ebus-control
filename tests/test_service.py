@@ -51,6 +51,8 @@ def test_ebusd_launcher_off_by_default():
     s = Settings.from_mapping({"enable_bus":True, "network_device":"enh:192.0.2.128:9999"})
     args = build_args(s, None)
     assert "--readonly" in args
+    assert "--pollinterval=0" in args
+    assert not any(arg.startswith("--scanconfig") for arg in args)
     assert all("SetMode" not in arg and "--accesslevel=*" not in arg for arg in args)
 
 
