@@ -18,6 +18,7 @@ services:
   - mqtt:need
 options:
   enable_bus: false
+  raw_capture: false
   network_device: ""
   mqtt_prefix: "vaillant_ebus/v1"
   poll_interval: 30
@@ -29,6 +30,7 @@ options:
   flow_max: 65.0
 schema:
   enable_bus: bool
+  raw_capture: bool
   network_device: str?
   mqtt_prefix: str
   poll_interval: int(10,300)

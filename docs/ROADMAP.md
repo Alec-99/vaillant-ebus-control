@@ -12,6 +12,9 @@ These are proposed milestones, **not promises or deployment schedules**. Detaile
 - [x] Offline simulation download, Docker mock-Supervisor integration smoke test
 - [x] Public privacy/secret scanning and curated release process
 - [x] Monitor data quality, schema-1 compatibility projection and schema-2 preview
+- [x] Default-off supervised native byte-log source candidate and bounded administrator archive
+- [ ] Validate actual HA authorization, native raw capture/rotation and error conditions before wider use
+- [ ] Hard disk quota and loss-accounted recording before unattended capture
 - [ ] Validate the 0.2.2 image build and HA publisher/consumer migration without enabling the bus
 
 ## Next — installation and quality

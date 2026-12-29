@@ -283,7 +283,7 @@ const vm = require("node:vm");
 const fs = require("node:fs");
 const elements = new Map();
 const element = id => {
-  if (!elements.has(id)) elements.set(id, {textContent:""});
+  if (!elements.has(id)) elements.set(id, {textContent:"",addEventListener(event,fn){this[event]=fn;}});
   return elements.get(id);
 };
 const read = id => element("live-" + id).textContent;
@@ -297,10 +297,10 @@ const good = {mqtt_connected:true, boiler_bus_enabled:true, controller_availabil
               sensor_status:{room:{age_s:19,reason:"ok",expires_at:"2026-12-01T10:09:41Z"}},
               telemetry_v2:{schema_version:2,bus_enabled:true,data_freshness_verified:false,sampled_at:"start",
                          completed_at:"end",measurements:{flow_actual_c:item}}};
-let data = good, refresh, expire, expireInput;
+let data = good, refresh, expire, expireInput, confirmed = false, navigated = [];
 const context = {
   document:{readyState:"complete",getElementById:element}, AbortController,
-  window:{setInterval(){},setTimeout(fn){refresh=fn;}},
+  window:{setInterval(){},setTimeout(fn){refresh=fn;},confirm(){return confirmed;},location:{assign(path){navigated.push(path);}}},
   setTimeout(fn,ms){if(ms<3000)expireInput=fn; else if(ms!==4000)expire=fn;},clearTimeout(){},
   async fetch(path) {
     if (path === "api/v1/status" && !data) throw Error("offline");
@@ -313,6 +313,15 @@ const empty = () => assert.doesNotMatch(read("flow_actual_c"),/36\.25/);
 (async()=>{
   await new Promise(resolve=>setImmediate(resolve));
   visible();
+  assert.equal(element("raw-capture-card").hidden,true);
+  assert.equal(element("raw-capture-download").disabled,true);
+  data={...good,raw_capture_opt_in:true}; await refresh();
+  assert.equal(element("raw-capture-card").hidden,false);
+  element("raw-capture-download").click(); assert.equal(navigated.length,0);
+  confirmed=true; element("raw-capture-download").click();
+  assert.deepEqual(navigated,["api/v1/raw-capture/download"]);
+  data=good; await refresh();
+  assert.equal(element("raw-capture-card").hidden,true);
   assert.match(read("inputs"), /evaluation-time.*room.*19 s.*10:09:41Z/);
   assert.match(read("producer"), /online.*1 s.*4 s/);
   assert.match(read("snapshot-time"), /start.*end.*fysieke meettijd onbekend/);

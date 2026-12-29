@@ -24,6 +24,7 @@ from vaillant_control.settings import load_settings
 from vaillant_control.supervisor import mqtt_broker
 from vaillant_control.telemetry import NAME_BY_REGISTER, decode, utc_now, validate_snapshot, legacy_schema1
 from vaillant_control.mqtt_api import MAX_PAYLOAD, parse_object, timestamp_utc, validate_runtime
+from vaillant_control.raw_evidence import admin_ingress, capture_archive
 
 LOG = logging.getLogger("vaillant-webui")
 WEB_ROOT = Path(__file__).resolve().parent / "webui"
@@ -60,7 +61,7 @@ def allowed_topic(path: str) -> bool:
 
 
 class ReadOnlyState:
-    def __init__(self, bus_enabled: bool = False, *, clock=utc_now, poll_interval=30):
+    def __init__(self, bus_enabled: bool = False, *, clock=utc_now, poll_interval=30, raw_capture=False):
         self.clock = clock
         self.max_age = timedelta(seconds=2 * poll_interval)
         self.received = {}
@@ -70,6 +71,7 @@ class ReadOnlyState:
         self.last_clock = None
         self.session_start = None
         self.bus_enabled = bus_enabled
+        self.raw_capture = raw_capture is True and bus_enabled is True
         self.connected = False
         self.condition = threading.Condition()
         self.messages = deque(maxlen=MAX_MESSAGES)
@@ -213,6 +215,7 @@ class ReadOnlyState:
                 "mode": "monitor-only", "write_enabled": False,
                 "mqtt_connected": self.connected,
                 "boiler_bus_enabled": self.bus_enabled,
+                "raw_capture_opt_in": self.raw_capture,
                 "boiler_measurement_freshness_verified": False,
                 "controller_availability": self.availability,
                 "last_received_at": self.last_message_at,
@@ -283,11 +286,12 @@ class IngressHandler(BaseHTTPRequestHandler):
     root = WEB_ROOT
     terminal_reader = staticmethod(read_cached)
     active_streams = threading.BoundedSemaphore(4)
+    active_exports = threading.BoundedSemaphore(1)
 
     def log_message(self, fmt, *args):
         LOG.debug("%s %s", self.client_address[0], fmt % args)
 
-    def _headers(self, status, kind, size=None):
+    def _headers(self, status, kind, size=None, attachment=False):
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Cache-Control", "no-store")
@@ -300,6 +304,8 @@ class IngressHandler(BaseHTTPRequestHandler):
                          "object-src 'none'; base-uri 'self'; form-action 'none'")
         if size is not None:
             self.send_header("Content-Length", str(size))
+        if attachment:
+            self.send_header("Content-Disposition", 'attachment; filename="vaillant-ebus-raw-preview.zip"')
         self.end_headers()
 
     def _json(self, value, status=200):
@@ -318,6 +324,10 @@ class IngressHandler(BaseHTTPRequestHandler):
             return self._json({"error": "Ingress-only access"}, 403)
         parsed = urlsplit(self.path)
         path = parsed.path
+        if path == "/api/v1/raw-capture/download":
+            if self.path != path:
+                return self._json({"error": "Not found"}, 404)
+            return self._raw_download()
         if path in STATIC:
             name, mime = STATIC[path]
             body = (self.root / name).read_bytes()
@@ -356,6 +366,27 @@ class IngressHandler(BaseHTTPRequestHandler):
             return self._stream(int(value))
         return self._json({"error": "Not found"}, 404)
 
+    def _raw_download(self):
+        if not admin_ingress(self.client_address[0], self.headers):
+            return self._json({"error": "Administrator Ingress required"}, 403)
+        if self.state.raw_capture is not True:
+            return self._json({"error": "Raw capture not enabled"}, 404)
+        if not self.active_exports.acquire(blocking=False):
+            return self._json({"error": "Download already in progress"}, 429)
+        try:
+            try:
+                body = capture_archive(enabled=True, authorized=True, snapshot_at=self.state.clock())
+            except (OSError, ValueError, PermissionError):
+                return self._json({"error": "No stable bounded native log available; retry after a short capture"}, 409)
+            self.connection.settimeout(15)
+            self.close_connection = True
+            self._headers(200, "application/zip", len(body), attachment=True)
+            self.wfile.write(body)
+        except (ConnectionError, TimeoutError, OSError):
+            self.close_connection = True
+        finally:
+            self.active_exports.release()
+
     def _stream(self, since):
         if not self.active_streams.acquire(blocking=False):
             return self._json({"error": "Too many streams"}, 429)
@@ -389,6 +420,7 @@ def make_server(state: ReadOnlyState, address=("0.0.0.0", 8099),
         "state": state, "trusted_peers": frozenset(trusted_peers),
         "root": Path(root), "terminal_reader": staticmethod(reader),
         "active_streams": threading.BoundedSemaphore(4),
+        "active_exports": threading.BoundedSemaphore(1),
     })
     return ThreadingHTTPServer(address, handler)
 
@@ -447,7 +479,8 @@ def attach_mqtt(state: ReadOnlyState, stop: threading.Event):
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     settings = load_settings()
-    state = ReadOnlyState(bus_enabled=settings.enable_bus, poll_interval=settings.poll_interval)
+    state = ReadOnlyState(bus_enabled=settings.enable_bus, poll_interval=settings.poll_interval,
+                          raw_capture=settings.raw_capture)
     stop = threading.Event()
     thread = threading.Thread(target=attach_mqtt, args=(state, stop), daemon=True)
     thread.start()

@@ -8,6 +8,7 @@ from pathlib import Path
 @dataclass(frozen=True)
 class Settings:
     enable_bus: bool = False
+    raw_capture: bool = False
     network_device: str = ""
     mqtt_prefix: str = "vaillant_ebus/v1"
     poll_interval: int = 30
@@ -26,8 +27,10 @@ class Settings:
         accepted = set(cls.__dataclass_fields__)
         values = {key: raw[key] for key in accepted if key in raw}
         s = cls(**values)
-        if type(s.enable_bus) is not bool or type(s.scanconfig) is not bool:
-            raise ValueError("enable_bus and scanconfig must be boolean")
+        if any(type(flag) is not bool for flag in (s.enable_bus, s.scanconfig, s.raw_capture)):
+            raise ValueError("enable_bus, raw_capture and scanconfig must be boolean")
+        if s.raw_capture and not s.enable_bus:
+            raise ValueError("raw_capture requires explicitly enabled read-only bus monitoring")
         if not isinstance(s.network_device, str):
             raise ValueError("network_device must be a string")
         if s.scanconfig:

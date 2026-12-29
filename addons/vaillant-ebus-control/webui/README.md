@@ -7,6 +7,6 @@ The same source files serve two distinct modes:
 
 Eight tabs: Overview, Thermostat, Heat Curve / Timeline, Diagnostics, Events, MQTT Debugger, Terminal and Settings. The thermostat and heat curve inputs remain simulations **even in Ingress mode**. Cached BAI readings include `cache_unverified` because the physical measurement timestamp is unknown.
 
-The MQTT viewer is read-only, the container shell is disabled, and no SetMode or pump controls exist in this release.
+The optional private native byte-log card is hidden in the standalone demo. In live Ingress it offers an explicit ZIP download only when the separate capture opt-in is configured; the backend independently verifies current Supervisor administrator headers and fixed-file bounds. This is a supervised preview, not automatic capture or verified full frames. The MQTT viewer is read-only, the container shell is disabled, and no SetMode or pump controls exist in this release.
 
 Documentation: [architecture](../../../docs/ARCHITECTURE.md), [installation](../../../docs/INSTALLATION.md), [roadmap](../../../docs/ROADMAP.md).

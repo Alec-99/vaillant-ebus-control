@@ -59,7 +59,16 @@
   }
 
   let expiryTimer;
+  function rawCaptureState(enabled) {
+    const card = $("raw-capture-card"), button = $("raw-capture-download"), note = $("raw-capture-state");
+    if (!card || !button || !note) return;
+    card.hidden = !enabled;
+    button.disabled = !enabled;
+    note.textContent = "Opt-in geconfigureerd; opname en volledigheid niet bevestigd. Alleen beheerder kan downloaden.";
+  }
+
   function clearStatus() {
+    rawCaptureState(false);
     clearTimeout(expiryTimer);
     for (const [key] of FIELDS) asField(key, null);
     markConnection("Geen actuele verbinding met Ingress-backend", false);
@@ -73,6 +82,7 @@
     clearTimeout(expiryTimer);
     const connected = status.mqtt_connected === true;
     const enabled = status.boiler_bus_enabled === true;
+    rawCaptureState(enabled && status.raw_capture_opt_in === true);
     const received = status.received_age_s;
     const produced = status.produced_age_s;
     const remaining = key => status.max_age_s - produced[key] - elapsed;
@@ -211,6 +221,12 @@
     $("live-footer").textContent = "HA Ingress · read-only backend · geen ketelsturing";
     if (window.VaillantTerminalRefresh) window.VaillantTerminalRefresh();
     $("live-stream-status").textContent = "MQTT-stream verbinden…";
+    const rawButton = $("raw-capture-download");
+    if (rawButton) rawButton.addEventListener("click", () => {
+      if (!rawButton.disabled && window.confirm("Download privé eBUS-bytegegevens? Bewaar ze lokaal en deel ze niet publiek.")) {
+        window.location.assign("api/v1/raw-capture/download");
+      }
+    });
     refreshStatus();
     refreshEvents();
     await loadInitial();

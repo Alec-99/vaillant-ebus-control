@@ -8,9 +8,10 @@ All public versions are curated from reviewed changes in the maintainer's privat
 - Validate known cache reply status tokens and distinguish query time from unknown physical observation time.
 - Keep telemetry schema 1 and existing MQTT field names; the old `flow_target_c` is intentionally null/unavailable rather than a falsely identified target. Add parallel schema 2 with `boiler_target_c` and an explicitly unknown reference, and aligned read-only Ingress status.
 - Clear or suppress stale producer status and values; maintain bounded debugger history without treating it as live measurement.
-- Add strict structured input validation and migration/recovery regressions. Existing passive decoder, adapter launcher, default bus-disabled configuration and monitor-only boundaries are unchanged.
+- Add strict structured input validation and migration/recovery regressions.
+- Add separate, default-off native byte-log preview using the pinned daemon’s byte logger, with fixed private files and explicit administrator-only bounded ZIP export. Native rotation is not a hard quota; supervise a short test and stop capture. Existing passive decoder, adapter launcher, default bus-disabled configuration and monitor-only boundaries are unchanged.
 
-**Experimental:** previous publishers must supply valid recent timestamps, stable source and explicit `quality: "ok"`; legacy consumers must handle null target values. See the [migration and rollback checklist](docs/INSTALLATION.md#upgrade-to-022-preview). The raw passive-capture/parameter-discovery research is not part of this preview. Local pure tests are separate from Home Assistant image installation, actual broker/adapter compatibility or field acceptance; those gates remain outstanding.
+**Experimental:** previous publishers must supply valid recent timestamps, stable source and explicit `quality: "ok"`; legacy consumers must handle null target values. See the [migration and rollback checklist](docs/INSTALLATION.md#upgrade-to-022-preview). The native byte-log preview does not reconstruct verified frames or perform parameter discovery. Local pure tests are separate from Home Assistant image installation, actual broker/adapter compatibility or field acceptance; those gates remain outstanding.
 
 ## 0.2.1 — Passive ebusd startup correction
 
