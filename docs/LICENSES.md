@@ -13,3 +13,5 @@ Unless otherwise noted, the original Vaillant eBUS Monitor add-on, UI, test and 
 - Vaillant and Home Assistant are trademarks of their respective owners. No manufacturer endorsement or official integration is claimed.
 
 Keep all third-party copyright notices and source availability information when distributing modified builds or binaries.
+
+The original Python passive evidence decoder implements public eBUS framing/CRC and documented Vaillant profile field encodings; it neither embeds household capture records nor republishes any full upstream profile. See the pinned [ebusd symbol implementation](https://github.com/Alec-99/ebusd/blob/38db2d28bd5622cadb6078c1662c6f7da5cef891/src/lib/ebus/symbol.cpp) and [public Vaillant profile](https://github.com/eBUS/ebus.github.io/blob/8f6e45a67c9e02ffb21be0479d2c71dddf4f1143/en/vaillant/08.bai.csv). The decoder code and wholly synthetic fixtures are covered by this project's GPL-3.0-only license.

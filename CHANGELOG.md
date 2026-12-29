@@ -2,6 +2,12 @@
 
 All public versions are curated from reviewed changes in the maintainer's private development source. Private research logs and intermediate commits are not mirrored.
 
+## 0.2.3 — Passive offline decoder inside the add-on
+
+- Add explicit administrator-only local decoding of the same stable bounded native snapshot as the raw ZIP export. Preview the last recognized record per family in the current log and download all recognized records plus evidence counts as private JSON.
+- Verify pinned record format, native-file SHA-256, escaped wire CRC, command/response acknowledgements and exact widths. Status01Evidence9, Status02 and DateTime are experimental observations only; never infer the unknown final two Status01 bytes or assign semantics to the opaque state code.
+- No change to the live BAI CSV profile, MQTT fields, sensor freshness, raw-capture default, adapter startup or heating commands. No automatic decoding, storage or upload; a snapshot containing sent-direction records is refused. Physical semantics and native firmware compatibility are not established.
+
 ## 0.2.2 — Monitor data quality and migration preview
 
 - Treat fault, missing, replayed and expired sensor readings conservatively; the room/outdoor demand is simulation only and requires a fresh, valid pair.
