@@ -36,7 +36,7 @@ def test_cache_snapshot_types_and_no_false_freshness_claims():
         return sample_reader(register)
     report = capture(bus_enabled=True, reader=read, now=NOW)
     fields = report["measurements"]
-    assert report["schema_version"] == 1
+    assert report["schema_version"] == 2
     assert report["kind"] == "read_only_bai_cache"
     assert report["data_freshness_verified"] is False
     assert set(called) == {field.register for field in FIELDS}
@@ -47,7 +47,10 @@ def test_cache_snapshot_types_and_no_false_freshness_claims():
     assert fields["flow_actual_c"]["value"] == pytest.approx(36.25)
     assert fields["return_actual_c"]["value"] == 31.5
     assert fields["return_actual_c"]["unit"] == "°C"
-    assert fields["flow_target_c"]["value"] == 39.0
+    assert "flow_target_c" not in fields
+    assert fields["boiler_target_c"]["value"] == 39.0
+    assert fields["boiler_target_c"]["target_reference"] == "unknown"
+    assert legacy_values(report)["FlowTempDesired"] == "39.0"
     assert fields["flame"]["value"] == "on"
     assert fields["pump"]["value"] == "on"
     assert fields["boiler_state"]["value"] == 7
@@ -114,10 +117,10 @@ def test_service_publishes_quality_snapshot_without_bus(monkeypatch, tmp_path):
     service.mqtt = MagicMock()
     service.publish_snapshot()
     sent = {call.args[0]: call for call in service.mqtt.publish.call_args_list}
-    report = json.loads(sent[topic("state/boiler/telemetry")].args[1])
+    report = json.loads(sent[topic("state/boiler/telemetry_v2")].args[1])
     assert report["bus_enabled"] is False
     assert all(x["quality"] == "disabled" for x in report["measurements"].values())
-    assert sent[topic("state/boiler/telemetry")].kwargs["retain"] is True
+    assert sent[topic("state/boiler/telemetry_v2")].kwargs["retain"] is True
     assert json.loads(sent[topic("state/boiler/diagnostics")].args[1]) == {}
     assert json.loads(sent[topic("state/runtime")].args[1])["write_enabled"] is False
 
@@ -136,7 +139,7 @@ def test_service_reads_only_allowlisted_cache_and_clears_invalid(monkeypatch, tm
     service.mqtt = MagicMock()
     service.publish_snapshot()
     sent = {call.args[0]: call for call in service.mqtt.publish.call_args_list}
-    snapshot = json.loads(sent[topic("state/boiler/telemetry")].args[1])
+    snapshot = json.loads(sent[topic("state/boiler/telemetry_v2")].args[1])
     assert set(seen) == ALLOWED
     assert snapshot["measurements"]["return_actual_c"]["value"] is None
     assert snapshot["measurements"]["return_actual_c"]["quality"] == "unavailable"
@@ -160,3 +163,68 @@ def test_diagnostic_socket_request_is_cache_only(monkeypatch):
     assert sent == [b"read -c bai ReturnTemp\n"]
     with pytest.raises(ValueError):
         ebusd_client.request("SetMode")
+
+
+def test_exact_sensor_layout_and_safe_fault_evidence():
+    from web_server import ReadOnlyState, terminal_command
+    state = ReadOnlyState(True, clock=lambda: NOW)
+    for register, prefix, key in (("FlowTemp", "0;", "flow_actual_c"),
+                                  ("ReturnTemp", "0;65000;", "return_actual_c")):
+        for status in ("0", "ok"):
+            report = capture(bus_enabled=True, reader=lambda _: prefix + status, now=NOW)
+            assert report["measurements"][key]["value"] == 0
+            assert legacy_values(report)[register] == "0.0"
+        for status in ("85", "170", "circuit", "cutoff", "o", "", "ok;ok", "ok ", "OK",
+                       "unknown", "notok", "0.0", "ok\n", "ok\x00", "x" * 300):
+            raw = prefix + status
+            assert safe_value(register, raw) is None
+            report = capture(bus_enabled=True, reader=lambda _: raw, now=NOW)
+            item = report["measurements"][key]
+            assert item["value"] is None and item["quality"] == "invalid" and item["reason"]
+            if status in ("85", "170", "circuit", "cutoff"):
+                assert item["raw_status"] == status and item["raw_reply"] == raw
+            else:
+                assert item["raw_reply"] is None
+            assert register not in legacy_values(report)
+            reply = terminal_command("read -c bai " + register, state, lambda _: raw)
+            assert reply["kind"] == "unavailable" and "value" not in reply and raw not in reply["output"]
+    for raw in ("31", "31;ok", "31;;ok", "31;65536;ok", "31;65000", "31;1;ok;"):
+        assert safe_value("ReturnTemp", raw) is None
+    assert safe_value("FlowTemp", "36.25") is None
+
+
+def test_query_times_distinct_and_disabled_has_no_read():
+    from datetime import timedelta
+    from vaillant_control.telemetry import validate_snapshot
+    times = [NOW + timedelta(seconds=i) for i in range(10)]
+    report = capture(bus_enabled=True, reader=sample_reader, clock=iter(times).__next__)
+    assert report["sampled_at"] == times[0].isoformat()
+    assert report["completed_at"] == times[-1].isoformat()
+    assert [x["read_at"] for x in report["measurements"].values()] == [t.isoformat() for t in times[1:-1]]
+    assert validate_snapshot(report, True) == NOW
+    disabled = capture(bus_enabled=False, reader=lambda _: pytest.fail("disabled"), now=NOW)
+    assert all(x["read_at"] is None for x in disabled["measurements"].values())
+    assert validate_snapshot(disabled, False) == NOW
+
+
+def test_legacy_projection_preserves_fields_but_never_labels_boiler_target_as_flow():
+    from vaillant_control.telemetry import legacy_schema1, validate_snapshot
+    original = capture(bus_enabled=True, reader=sample_reader, now=NOW)
+    before = json.dumps(original)
+    legacy = legacy_schema1(original)
+    assert legacy["schema_version"] == 1 and original["schema_version"] == 2
+    assert legacy["measurements"]["flow_actual_c"]["value"] == 36.25
+    assert legacy["measurements"]["return_actual_c"]["value"] == 31.5
+    flow_target = legacy["measurements"]["flow_target_c"]
+    assert flow_target["value"] is None and flow_target["quality"] == "unavailable"
+    assert flow_target["observed_at"] is None and flow_target["freshness_verified"] is False
+    assert "boiler_target_c" not in legacy["measurements"]
+    assert original["measurements"]["boiler_target_c"]["value"] == 39.0
+    assert original["measurements"]["boiler_target_c"]["target_reference"] == "unknown"
+    assert "flow_target_c" not in original["measurements"]
+    assert json.dumps(original) == before
+    with pytest.raises(ValueError):
+        validate_snapshot(legacy, True)
+    disabled = legacy_schema1(capture(bus_enabled=False, reader=lambda _: pytest.fail("bus disabled"), now=NOW))
+    assert all(x["value"] is None and x["quality"] == "disabled" and x["read_at"] is None
+               for x in disabled["measurements"].values())

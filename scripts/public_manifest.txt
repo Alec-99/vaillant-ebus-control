@@ -18,6 +18,7 @@ addons/vaillant-ebus-control/app/vaillant_control/__init__.py
 addons/vaillant-ebus-control/app/vaillant_control/algorithm.py
 addons/vaillant-ebus-control/app/vaillant_control/ebusd_client.py
 addons/vaillant-ebus-control/app/vaillant_control/mqtt_api.py
+addons/vaillant-ebus-control/app/vaillant_control/raw_evidence.py
 addons/vaillant-ebus-control/app/vaillant_control/settings.py
 addons/vaillant-ebus-control/app/vaillant_control/storage.py
 addons/vaillant-ebus-control/app/vaillant_control/supervisor.py
@@ -65,6 +66,7 @@ tests/test_curve_simulator.py
 tests/test_ingress_web.py
 tests/test_mqtt_api.py
 tests/test_packaging.py
+tests/test_raw_evidence.py
 tests/test_service.py
 tests/test_settings_storage.py
 tests/test_webui_standalone.py

@@ -6,16 +6,16 @@
 (() => {
   "use strict";
   const $ = id => document.getElementById(id);
-  const GET = async path => {
+  const GET = async (path, signal) => {
     const response = await fetch(path, { method: "GET", credentials: "same-origin",
-      cache: "no-store", headers: { "Accept": "application/json" } });
+      signal, cache: "no-store", headers: { "Accept": "application/json" } });
     const body = await response.json();
     if (!response.ok) throw new Error(body.error || "API " + response.status);
     return body;
   };
   const FIELDS = [
     ["flow_actual_c", "Aanvoer"], ["return_actual_c", "Retour"],
-    ["flow_target_c", "Ketel-setpoint"], ["flame", "Brander"],
+    ["boiler_target_c", "Ketel-setpoint"], ["flame", "Brander"],
     ["pump", "Pomp"], ["boiler_state", "Toestand"],
     ["modulation_desired_pct", "Modulatievraag"],
     ["remaining_boiler_block_min", "Branderblokkering"]
@@ -42,37 +42,99 @@
     if (window.VaillantMqttViewer) window.VaillantMqttViewer.setConnection(state);
   }
 
-  function asField(key, observation) {
+  const seconds = value => Number.isFinite(value) ? Math.floor(value) + " s" : "—";
+
+  function asField(key, item) {
     const node = $("live-" + key);
     if (!node) return;
-    if (!observation || observation.value === null || observation.value === undefined) {
-      node.textContent = "— · " + (observation ? observation.quality : "geen telemetrie");
+    const query = item?.read_at ? " · opgevraagd " + item.read_at : "";
+    if (item?.quality !== "cache_unverified" || item.freshness_verified !== false ||
+        item.observed_at !== null || !item.read_at ||
+        !(Number.isFinite(item.value) || ["on", "off"].includes(item.value))) {
+      node.textContent = "— · " + (item?.reason || item?.quality || "geen telemetrie") + query;
       return;
     }
-    const unit = observation.unit ? " " + observation.unit : "";
-    // Cache value is displayed with explicit uncertainty, never as confirmed live.
-    node.textContent = String(observation.value) + unit + " · " + observation.quality;
+    node.textContent = String(item.value) + (item.unit ? " " + item.unit : "") +
+      " · cache_unverified" + query;
   }
 
-  function applyStatus(status) {
-    markConnection(status.mqtt_connected ? "MQTT verbonden · alleen lezen" :
-      "Ingress actief · MQTT niet verbonden", Boolean(status.mqtt_connected));
-    $("live-bus-state").textContent = status.boiler_bus_enabled
-      ? "Adapter ingeschakeld · cache niet als vers bevestigd"
-      : "Adapter uitgeschakeld · geen echte ketelmetingen";
-    const rt = status.runtime;
-    $("live-controller-state").textContent = rt && rt.controller
-      ? String(rt.controller) + " · geen eBUS-schrijfrechten"
-      : "Geen controllerstatus ontvangen";
-    const telemetry = status.telemetry;
-    if (telemetry && telemetry.measurements) {
-      for (const [key] of FIELDS) asField(key, telemetry.measurements[key]);
-      $("live-snapshot-time").textContent = telemetry.sampled_at
-        ? "Cache uitgevraagd: " + telemetry.sampled_at + " · oorspronkelijke meettijd onbekend"
-        : "Geen eBUS-meettijd bekend";
+  let expiryTimer;
+  function rawCaptureState(enabled) {
+    const card = $("raw-capture-card"), button = $("raw-capture-download"), note = $("raw-capture-state");
+    if (!card || !button || !note) return;
+    card.hidden = !enabled;
+    button.disabled = !enabled;
+    note.textContent = "Opt-in geconfigureerd; opname en volledigheid niet bevestigd. Alleen beheerder kan downloaden.";
+  }
+
+  function clearStatus() {
+    rawCaptureState(false);
+    clearTimeout(expiryTimer);
+    for (const [key] of FIELDS) asField(key, null);
+    markConnection("Geen actuele verbinding met Ingress-backend", false);
+    $("live-bus-state").textContent = "Adapterstatus onbekend";
+    $("live-controller-state").textContent = $("live-producer").textContent = "Producent onbekend";
+    $("live-inputs").textContent = "Geen actuele evaluatie beschikbaar";
+    $("live-snapshot-time").textContent = "Geen actuele status beschikbaar";
+  }
+
+  function applyStatus(status, elapsed) {
+    clearTimeout(expiryTimer);
+    const connected = status.mqtt_connected === true;
+    const enabled = status.boiler_bus_enabled === true;
+    rawCaptureState(enabled && status.raw_capture_opt_in === true);
+    const received = status.received_age_s;
+    const produced = status.produced_age_s;
+    const remaining = key => status.max_age_s - produced[key] - elapsed;
+    const ready = connected && status.controller_availability === "online" &&
+      status.producer_ready === true && remaining("runtime") > 0;
+    markConnection(connected ? "MQTT verbonden · alleen lezen" :
+      "Ingress actief · MQTT niet verbonden", connected);
+    $("live-bus-state").textContent = enabled
+      ? "Adapter geconfigureerd · decoderstatus onbekend" : "Adapter uitgeschakeld";
+    const producer = "Producent meldt " + status.controller_availability +
+      " (ontvangst " + seconds(received.availability) + " geleden) · " +
+      (ready ? "recente monitorstatus" : "geen actuele monitorstatus") +
+      " · runtime ontvangen / geëvalueerd " + seconds(received.runtime) + " / " +
+      seconds(produced.runtime) + " geleden";
+    $("live-controller-state").textContent = producer;
+    $("live-producer").textContent = producer + " · " + $("live-bus-state").textContent;
+    const sensors = Object.entries(status.sensor_status);
+    const validFor = sensor => (Date.parse(sensor.expires_at) - Date.parse(status.status_at)) / 1000 - elapsed;
+    const inputTtl = Math.min(...sensors.filter(([, sensor]) => sensor.reason === "ok")
+      .map(([, sensor]) => validFor(sensor)));
+    function showInputs(current) {
+      const inputs = sensors.map(([role, sensor]) =>
+        role + " · " + (current ? sensor.reason : "historiek") + " · leeftijd bij status " +
+        seconds(sensor.age_s) + " · vervalt " + (sensor.expires_at || "—"));
+      $("live-inputs").textContent = [
+        current ? "Evaluatie " + status.runtime.timestamp + " · " + status.runtime.reason :
+          "Geen actuele evaluatie · laatst geëvalueerd " + (status.last_evaluated_at || "—"), ...inputs
+      ].join(" | ");
+    }
+    showInputs(ready && status.runtime && inputTtl > 0);
+    const batch = ready && enabled && remaining("telemetry") > 0 &&
+      status.telemetry_v2?.schema_version === 2 && status.telemetry_v2.bus_enabled === true && status.telemetry_v2.data_freshness_verified === false
+      ? status.telemetry_v2 : null;
+    for (const [key] of FIELDS) asField(key, batch?.measurements?.[key]);
+    const ages = " · telemetrie ontvangen / gestart " + seconds(received.telemetry) +
+      " / " + seconds(produced.telemetry) + " geleden";
+    $("live-snapshot-time").textContent = !enabled ? "Adapter uitgeschakeld · geen cachelezing" :
+      !batch ? "Geen actuele cachebatch" + ages :
+      "Cachebatch " + status.cache_value_count + "/" + FIELDS.length + " · " + batch.sampled_at + " – " +
+      batch.completed_at + ages + " · fysieke meettijd onbekend";
+    // Expiring one input or batch need not imply loss of MQTT or the producer.
+    const ttl = Math.min(ready ? remaining("runtime") : Infinity,
+      batch ? remaining("telemetry") : Infinity, ready && inputTtl > 0 ? inputTtl : Infinity);
+    if (elapsed + ttl < 10) {
+      const started = Date.now();
+      expiryTimer = setTimeout(() => {
+        const age = elapsed + Math.max(ttl, (Date.now() - started) / 1000);
+        if (age >= 10) clearStatus();
+        else applyStatus(status, age + 0.001);
+      }, ttl * 1000);
     } else {
-      for (const [key] of FIELDS) asField(key, null);
-      $("live-snapshot-time").textContent = "Nog geen telemetrie-bericht ontvangen";
+      expiryTimer = setTimeout(clearStatus, (10 - elapsed) * 1000);
     }
   }
 
@@ -108,11 +170,9 @@
   async function loadInitial() {
     try {
       const data = await GET("api/v1/mqtt");
-      markConnection(data.connected ? "MQTT verbonden · alleen lezen" :
-        "Ingress actief · MQTT niet verbonden", Boolean(data.connected));
       for (const msg of data.messages || []) addMessage(msg);
     } catch (error) {
-      markConnection("Ingress-API niet bereikbaar: " + error.message, false);
+      $("live-stream-status").textContent = "Berichtgeschiedenis niet bereikbaar";
     }
   }
 
@@ -133,11 +193,19 @@
   }
 
   async function refreshStatus() {
+    const controller = new AbortController();
+    const started = Date.now();
+    const timeout = setTimeout(() => controller.abort(), 4000);
     try {
-      applyStatus(await GET("api/v1/status"));
-    } catch (error) {
-      markConnection("Geen verbinding met Ingress-backend", false);
-      $("live-snapshot-time").textContent = "Backend niet bereikbaar; geen actuele status";
+      const status = await GET("api/v1/status", controller.signal);
+      const elapsed = (Date.now() - started) / 1000;
+      if (elapsed < 0 || elapsed > 4) clearStatus();
+      else applyStatus(status, elapsed);
+    } catch (_) {
+      clearStatus();
+    } finally {
+      clearTimeout(timeout);
+      window.setTimeout(refreshStatus, 5000);
     }
   }
 
@@ -153,9 +221,16 @@
     $("live-footer").textContent = "HA Ingress · read-only backend · geen ketelsturing";
     if (window.VaillantTerminalRefresh) window.VaillantTerminalRefresh();
     $("live-stream-status").textContent = "MQTT-stream verbinden…";
-    await Promise.all([refreshStatus(), refreshEvents(), loadInitial()]);
+    const rawButton = $("raw-capture-download");
+    if (rawButton) rawButton.addEventListener("click", () => {
+      if (!rawButton.disabled && window.confirm("Download privé eBUS-bytegegevens? Bewaar ze lokaal en deel ze niet publiek.")) {
+        window.location.assign("api/v1/raw-capture/download");
+      }
+    });
+    refreshStatus();
+    refreshEvents();
+    await loadInitial();
     openStream();
-    window.setInterval(refreshStatus, 5000);
     window.setInterval(refreshEvents, 10000);
   }
 

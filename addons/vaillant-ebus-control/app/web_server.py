@@ -9,8 +9,8 @@ Security boundary:
 """
 from __future__ import annotations
 
-from collections import deque
-from datetime import datetime, timezone
+from collections import Counter, deque
+from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
@@ -22,7 +22,9 @@ from urllib.parse import parse_qs, urlsplit
 from vaillant_control.ebusd_client import ALLOWED, request as read_cached
 from vaillant_control.settings import load_settings
 from vaillant_control.supervisor import mqtt_broker
-from vaillant_control.telemetry import NAME_BY_REGISTER, decode
+from vaillant_control.telemetry import NAME_BY_REGISTER, decode, utc_now, validate_snapshot, legacy_schema1
+from vaillant_control.mqtt_api import MAX_PAYLOAD, parse_object, timestamp_utc, validate_runtime
+from vaillant_control.raw_evidence import admin_ingress, capture_archive
 
 LOG = logging.getLogger("vaillant-webui")
 WEB_ROOT = Path(__file__).resolve().parent / "webui"
@@ -38,10 +40,9 @@ STATIC = {
 INGRESS_PEERS = frozenset({"172.30.32.2"})
 MAX_MESSAGES = 200
 MAX_EVENTS = 80
-MAX_PAYLOAD = 8192
 PREFIX = "vaillant_ebus/v1/"
 STATE_SUFFIXES = frozenset({
-    "availability", "state/runtime", "state/boiler/telemetry",
+    "availability", "state/runtime", "state/boiler/telemetry", "state/boiler/telemetry_v2",
     "state/boiler/diagnostics", "state/climate/temperature",
     "state/climate/mode", "state/climate/current_temperature",
     "state/climate/action", "state/weather/outdoor",
@@ -59,13 +60,18 @@ def allowed_topic(path: str) -> bool:
     return False
 
 
-def timestamp() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
 class ReadOnlyState:
-    def __init__(self, bus_enabled: bool = False):
+    def __init__(self, bus_enabled: bool = False, *, clock=utc_now, poll_interval=30, raw_capture=False):
+        self.clock = clock
+        self.max_age = timedelta(seconds=2 * poll_interval)
+        self.received = {}
+        self.last_observations = {}
+        self.produced = {}
+        self.rejections = Counter()
+        self.last_clock = None
+        self.session_start = None
         self.bus_enabled = bus_enabled
+        self.raw_capture = raw_capture is True and bus_enabled is True
         self.connected = False
         self.condition = threading.Condition()
         self.messages = deque(maxlen=MAX_MESSAGES)
@@ -79,15 +85,65 @@ class ReadOnlyState:
     def set_connected(self, connected: bool):
         with self.condition:
             self.connected = bool(connected)
+            if not connected:
+                self._clear()
+                self.availability = "unknown"
             self.condition.notify_all()
 
+    def _clear(self):
+        self.runtime = self.telemetry = None
+        self.session_start = self.clock()
+
+    def _expire(self, now):
+        if self.last_clock and now < self.last_clock:
+            self._clear()
+        self.last_clock = now
+        for key in ("runtime", "telemetry"):
+            if getattr(self, key) and now - self.produced[key] > self.max_age:
+                setattr(self, key, None)
+                if key == "runtime":
+                    self.telemetry = None
+
+    def _accept(self, key, payload, retained, now):
+        if retained or not self.connected or self.availability != "online":
+            self.rejections["retained" if retained else "not-online"] += 1
+            return
+        try:
+            data = parse_object(payload)
+            stamp = timestamp_utc(data.get("timestamp" if key == "runtime" else "sampled_at"))
+            if key in self.produced and stamp <= self.produced[key]:
+                self.rejections[key + "-replay"] += 1
+                return
+            if (not timedelta(0) <= now - stamp <= self.max_age
+                    or self.session_start and stamp < self.session_start):
+                self.rejections[key + "-time"] += 1
+                return
+            if key == "runtime":
+                validate_runtime(data, self.bus_enabled)
+                self.last_observations = data["sensors"]
+            else:
+                validate_snapshot(data, self.bus_enabled)
+                if timestamp_utc(data["completed_at"]) > now:
+                    raise ValueError("future")
+        except ValueError:
+            self.rejections[key + "-invalid"] += 1
+            setattr(self, key, None)
+            if key == "runtime":
+                self.telemetry = None
+            return
+        self.received[key] = now
+        self.produced[key] = stamp
+        setattr(self, key, data)
+
     def ingest(self, path: str, payload: bytes, qos: int = 0, retained: bool = False):
-        if not allowed_topic(path):
+        if not allowed_topic(path) or not isinstance(payload, bytes) or type(qos) is not int or qos not in (0, 1, 2):
             return False
         # Never decode or store arbitrary household MQTT payloads.
         text = payload[:MAX_PAYLOAD].decode("utf-8", errors="replace")
-        stamp = timestamp()  # received timestamp; NOT source bus observation time
         with self.condition:
+            now = self.clock()
+            self._expire(now)
+            stamp = now.isoformat()
             self.sequence += 1
             self.messages.append({
                 "id": self.sequence, "topic": path, "payload": text,
@@ -97,18 +153,14 @@ class ReadOnlyState:
             self.last_message_at = stamp
             suffix = path[len(PREFIX):] if path.startswith(PREFIX) else ""
             if suffix == "availability":
-                self.availability = text if text in ("online", "offline") else "unknown"
-            if suffix in ("state/runtime", "state/boiler/telemetry"):
-                try:
-                    data = json.loads(text) if len(payload) <= MAX_PAYLOAD else None
-                except (ValueError, TypeError):
-                    data = None
-                if not isinstance(data, dict):
-                    data = None
-                if suffix == "state/runtime":
-                    self.runtime = data
-                else:
-                    self.telemetry = data
+                self.received["availability"] = now
+                self.availability = text if payload in (b"online", b"offline") else "unknown"
+                if self.availability != "online":
+                    self._clear()
+            elif suffix == "state/runtime":
+                self._accept("runtime", payload, retained, now)
+            elif suffix == "state/boiler/telemetry_v2":
+                self._accept("telemetry", payload, retained, now)
             self.events.append({
                 "id": self.sequence, "timestamp": stamp,
                 "type": "mqtt-received", "topic": path,
@@ -129,15 +181,47 @@ class ReadOnlyState:
 
     def status(self) -> dict:
         with self.condition:
+            now = self.clock()
+            self._expire(now)
+            ready = self.connected and self.availability == "online" and self.runtime is not None
+            batch = self.telemetry if ready and self.bus_enabled else None
+            sensors = {}
+            runtime = self.runtime if ready else None
+            # Keep only timing metadata visible during silence, never an old decision.
+            for role, item in self.last_observations.items():
+                latest = dict(item)
+                if not ready:
+                    latest["reason"] = "history"
+                if item["observed_at"]:
+                    latest["age_s"] = (now - timestamp_utc(item["observed_at"])).total_seconds()
+                    if item["reason"] == "ok" and now > timestamp_utc(item["expires_at"]):
+                        latest["reason"] = "expired"
+                        runtime = None
+                sensors[role] = latest
+            cache = "unknown" if self.bus_enabled else "disabled"
+            count = 0
+            if batch:
+                count = sum(x["quality"] == "cache_unverified" for x in batch["measurements"].values())
+                cache = "complete" if count == len(NAME_BY_REGISTER) else "partial" if count else "unavailable"
             return {
+                "status_at": now.isoformat(), "max_age_s": self.max_age.total_seconds(),
+                "producer_ready": ready, "cache_result": cache, "cache_value_count": count,
+                "decoder_ready": None,  # no launcher or decoder readiness signal
+                "sensor_status": sensors,
+                "last_evaluated_at": self.produced["runtime"].isoformat() if "runtime" in self.produced else None,
+                "received_age_s": {k: (now - v).total_seconds() for k, v in self.received.items() if v <= now},
+                "produced_age_s": {k: (now - v).total_seconds() for k, v in self.produced.items() if v <= now},
+                "rejections": dict(self.rejections),
                 "mode": "monitor-only", "write_enabled": False,
                 "mqtt_connected": self.connected,
                 "boiler_bus_enabled": self.bus_enabled,
+                "raw_capture_opt_in": self.raw_capture,
                 "boiler_measurement_freshness_verified": False,
                 "controller_availability": self.availability,
                 "last_received_at": self.last_message_at,
-                "runtime": self.runtime,
-                "telemetry": self.telemetry,
+                "runtime": runtime,
+                "telemetry": legacy_schema1(batch) if batch else None,
+                "telemetry_v2": batch,
             }
 
     def recent_events(self) -> dict:
@@ -168,8 +252,9 @@ def terminal_command(command: str, state: ReadOnlyState, reader=read_cached) -> 
         snap = state.status()
         return {
             "command": cmd, "kind": "status",
-            "output": "Controller availability: " + snap["controller_availability"] +
-                      "; werkelijke ketelactie niet bevestigd; telemetrieversheid onbekend.",
+            "output": "Producent meldt " + snap["controller_availability"] +
+                      (" · recente runtime" if snap["producer_ready"] else " · geen actuele runtime") +
+                      " · werkelijke ketelactie en meettijd onbekend.",
         }
     parts = cmd.split(" ")
     if len(parts) != 4 or parts[:3] != ["read", "-c", "bai"] or parts[3] not in ALLOWED:
@@ -178,6 +263,7 @@ def terminal_command(command: str, state: ReadOnlyState, reader=read_cached) -> 
         return {"command": cmd, "kind": "unavailable",
                 "output": "eBUS uitgeschakeld. Geen cache-uitlezing uitgevoerd."}
     field = NAME_BY_REGISTER[parts[3]]
+    read_at = state.clock().isoformat()
     try:
         raw = reader(parts[3])
         value = decode(field, raw)
@@ -185,9 +271,10 @@ def terminal_command(command: str, state: ReadOnlyState, reader=read_cached) -> 
         return {"command": cmd, "kind": "unavailable",
                 "output": "Geen geldige cachewaarde beschikbaar; geen eBUS-telegram verstuurd."}
     return {
-        "command": cmd, "kind": "cache_unverified",
+        "command": cmd, "kind": "cache_unverified", "read_at": read_at, "observed_at": None,
         "output": str(value) + (" " + field.unit if field.unit else "") +
-                  " (ebusd-cache; fysieke meettijd onbekend, niet als live waarde gebruiken)",
+                  (" (aanvoer of retour onbekend)" if field.register == "FlowTempDesired" else "") +
+                  " (ebusd-cache " + read_at + ", fysieke meettijd onbekend, geen live waarde)",
         "value": value, "unit": field.unit, "freshness_verified": False,
     }
 
@@ -199,11 +286,12 @@ class IngressHandler(BaseHTTPRequestHandler):
     root = WEB_ROOT
     terminal_reader = staticmethod(read_cached)
     active_streams = threading.BoundedSemaphore(4)
+    active_exports = threading.BoundedSemaphore(1)
 
     def log_message(self, fmt, *args):
         LOG.debug("%s %s", self.client_address[0], fmt % args)
 
-    def _headers(self, status, kind, size=None):
+    def _headers(self, status, kind, size=None, attachment=False):
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Cache-Control", "no-store")
@@ -216,6 +304,8 @@ class IngressHandler(BaseHTTPRequestHandler):
                          "object-src 'none'; base-uri 'self'; form-action 'none'")
         if size is not None:
             self.send_header("Content-Length", str(size))
+        if attachment:
+            self.send_header("Content-Disposition", 'attachment; filename="vaillant-ebus-raw-preview.zip"')
         self.end_headers()
 
     def _json(self, value, status=200):
@@ -234,6 +324,10 @@ class IngressHandler(BaseHTTPRequestHandler):
             return self._json({"error": "Ingress-only access"}, 403)
         parsed = urlsplit(self.path)
         path = parsed.path
+        if path == "/api/v1/raw-capture/download":
+            if self.path != path:
+                return self._json({"error": "Not found"}, 404)
+            return self._raw_download()
         if path in STATIC:
             name, mime = STATIC[path]
             body = (self.root / name).read_bytes()
@@ -272,6 +366,27 @@ class IngressHandler(BaseHTTPRequestHandler):
             return self._stream(int(value))
         return self._json({"error": "Not found"}, 404)
 
+    def _raw_download(self):
+        if not admin_ingress(self.client_address[0], self.headers):
+            return self._json({"error": "Administrator Ingress required"}, 403)
+        if self.state.raw_capture is not True:
+            return self._json({"error": "Raw capture not enabled"}, 404)
+        if not self.active_exports.acquire(blocking=False):
+            return self._json({"error": "Download already in progress"}, 429)
+        try:
+            try:
+                body = capture_archive(enabled=True, authorized=True, snapshot_at=self.state.clock())
+            except (OSError, ValueError, PermissionError):
+                return self._json({"error": "No stable bounded native log available; retry after a short capture"}, 409)
+            self.connection.settimeout(15)
+            self.close_connection = True
+            self._headers(200, "application/zip", len(body), attachment=True)
+            self.wfile.write(body)
+        except (ConnectionError, TimeoutError, OSError):
+            self.close_connection = True
+        finally:
+            self.active_exports.release()
+
     def _stream(self, since):
         if not self.active_streams.acquire(blocking=False):
             return self._json({"error": "Too many streams"}, 429)
@@ -305,6 +420,7 @@ def make_server(state: ReadOnlyState, address=("0.0.0.0", 8099),
         "state": state, "trusted_peers": frozenset(trusted_peers),
         "root": Path(root), "terminal_reader": staticmethod(reader),
         "active_streams": threading.BoundedSemaphore(4),
+        "active_exports": threading.BoundedSemaphore(1),
     })
     return ThreadingHTTPServer(address, handler)
 
@@ -363,7 +479,8 @@ def attach_mqtt(state: ReadOnlyState, stop: threading.Event):
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     settings = load_settings()
-    state = ReadOnlyState(bus_enabled=settings.enable_bus)
+    state = ReadOnlyState(bus_enabled=settings.enable_bus, poll_interval=settings.poll_interval,
+                          raw_capture=settings.raw_capture)
     stop = threading.Event()
     thread = threading.Thread(target=attach_mqtt, args=(state, stop), daemon=True)
     thread.start()

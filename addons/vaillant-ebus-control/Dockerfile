@@ -24,6 +24,6 @@ COPY webui/ /opt/vaillant/webui/
 COPY rootfs/ /
 RUN chmod +x /etc/s6-overlay/s6-rc.d/ebusd/run /etc/s6-overlay/s6-rc.d/ebusd/finish \
     /etc/s6-overlay/s6-rc.d/vaillant-controller/run /etc/s6-overlay/s6-rc.d/vaillant-webui/run
-ARG BUILD_VERSION=0.2.1
+ARG BUILD_VERSION=0.2.2
 ARG BUILD_ARCH=amd64
 LABEL io.hass.type="app" io.hass.version="${BUILD_VERSION}" io.hass.arch="${BUILD_ARCH}"

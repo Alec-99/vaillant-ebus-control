@@ -11,6 +11,7 @@ import subprocess
 import time
 from vaillant_control.settings import load_settings
 from vaillant_control.supervisor import mqtt_broker
+from vaillant_control.raw_evidence import RAW_LOG_PATH, NATIVE_ROTATION_KIB, prepare_capture
 
 
 EBUSD = "/usr/local/bin/ebusd"
@@ -23,6 +24,9 @@ def build_args(settings, broker):
     args = [EBUSD, "--foreground", "--readonly", "--localhost", "--updatecheck=off",
             f"--device={settings.network_device}", f"--configpath={CONFIG_DIR}", "--pollinterval=0",
             "--mqtttopic=ebusd", "--mqttjson"]
+    if settings.raw_capture is True:
+        args += ["--lograwdata=bytes", f"--lograwdatafile={RAW_LOG_PATH}",
+                 f"--lograwdatasize={NATIVE_ROTATION_KIB}"]
     # The static BAI profile needs neither device identification nor polling.
     if broker:
         args += [f"--mqtthost={broker.host}", f"--mqttport={broker.port}"]
@@ -68,6 +72,10 @@ def main():
     env = {key: value for key, value in os.environ.items() if not key.startswith("EBUSD_")}
     try:
         check_decoder_config(env)
+        if settings.raw_capture is True:
+            prepare_capture()
+            os.umask(0o077)
+            logging.warning("Opt-in supervised native byte-log preview enabled; rotation is a soft limit. Stop after a short test.")
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         logging.error("Bus monitoring disabled until add-on restart: %s", exc)
         idle()

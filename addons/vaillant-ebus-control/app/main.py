@@ -3,71 +3,126 @@
 No code path in this file emits eBUS SetMode or changes the physical pump.
 """
 from __future__ import annotations
-from datetime import datetime, timezone
+from collections import Counter
+from datetime import datetime
 import json
 import logging
 from pathlib import Path
 import threading
 import time
 
-from vaillant_control.algorithm import Curve, Thermostat
+from vaillant_control.algorithm import Curve, Thermostat, Reading, MAX_AGE, FUTURE_TOLERANCE
 from vaillant_control.settings import load_settings
-from vaillant_control.mqtt_api import topic, parse_setpoint, parse_mode, parse_room_or_outdoor, discovery
+from vaillant_control.mqtt_api import (topic, parse_setpoint, parse_mode, discovery,
+                                       parse_object, sensor_identity, sensor_value, ROLES)
 from vaillant_control.storage import load as load_intent, save as save_intent
 from vaillant_control.supervisor import mqtt_broker
 from vaillant_control.ebusd_client import request as read_diagnostic
-from vaillant_control.telemetry import capture, legacy_values
+from vaillant_control.telemetry import capture, legacy_values, legacy_schema1, utc_now
 
 LOG = logging.getLogger("vaillant-control")
 
 
 class ControllerService:
-    def __init__(self, settings, storage: Path):
+    def __init__(self, settings, storage: Path, *, clock=utc_now):
         self.settings = settings
         self.storage = storage
         self.mode, self.target = load_intent(storage, settings.room_target)
         self.room = None
         self.outdoor = None
+        self.clock = clock
+        self.last_clock = None
+        self.sources = {}
+        self.observed = {}
+        self.reasons = dict.fromkeys(ROLES, "missing")
+        self.rejections = Counter()
         self.lock = threading.Lock()
         self.thermostat = Thermostat(Curve(slope=settings.curve_slope, kp=settings.room_kp,
                                            ki=settings.room_ki, min_flow=settings.flow_min,
                                            max_flow=settings.flow_max))
         self.mqtt = None
+        self.last_batch_start = None
 
-    def handle(self, path: str, payload: str, *, retained: bool = False) -> bool:
-        """Accept typed commands/sensor readings; reject retained commands."""
+    def _expire(self, now: datetime) -> bool:
+        rollback = self.last_clock is not None and now < self.last_clock
+        self.last_clock = now
+        changed = False
+        for role in ROLES:
+            reading = getattr(self, role)
+            if reading and (rollback or not reading.valid(now)):
+                self._invalidate(role, "clock-rollback" if rollback else "expired", now)
+                changed = True
+        return changed
+
+    def _invalidate(self, role, reason, now):
+        setattr(self, role, None)
+        self.reasons[role] = reason
+        self.thermostat.reset(now)
+
+    def _sensor(self, role, payload, now):
+        msg = parse_object(payload, sensor=True)
+        source, observed = sensor_identity(msg)
+        if role in self.sources and self.sources[role] != source:
+            raise ValueError("source-change")
+        if role in self.observed and observed <= self.observed[role]:
+            raise ValueError("replay")
+        if not -FUTURE_TOLERANCE <= now - observed <= MAX_AGE:
+            raise ValueError("age")
         try:
-            with self.lock:
-                if path == topic("control/climate/temperature/set"):
-                    if retained:
-                        return False
+            value = sensor_value(msg, role)
+        except ValueError as exc:
+            if role not in self.sources:
+                raise
+            # A newer, attributable bad observation advances the watermark too.
+            self.rejections[role + "-" + str(exc)] += 1
+            self._invalidate(role, str(exc), now)
+        else:
+            self.sources[role] = source
+            setattr(self, role, Reading(value, observed, source))
+            self.reasons[role] = "ok"
+        self.observed[role] = observed
+
+    def handle(self, path: str, payload: str | bytes, *, retained: bool = False) -> bool:
+        """True means publish a change, including an attributable fault or expiry."""
+        with self.lock:
+            now = self.clock()
+            changed = self._expire(now)
+            role = next((r for r in ROLES if path == topic("input/" + r)), None)
+            try:
+                if retained:
+                    raise ValueError("retained")
+                if role:
+                    self._sensor(role, payload, now)
+                elif path == topic("control/climate/temperature/set"):
                     self.target = parse_setpoint(payload)
                     save_intent(self.storage, self.mode, self.target)
                 elif path == topic("control/climate/mode/set"):
-                    if retained:
-                        return False
                     self.mode = parse_mode(payload)
                     save_intent(self.storage, self.mode, self.target)
-                elif path == topic("input/room"):
-                    new = parse_room_or_outdoor(payload, "room")
-                    if not new.valid(datetime.now(timezone.utc)):
-                        return False
-                    self.room = new
-                elif path == topic("input/outdoor"):
-                    new = parse_room_or_outdoor(payload, "outdoor")
-                    if not new.valid(datetime.now(timezone.utc)):
-                        return False
-                    self.outdoor = new
                 else:
-                    return False
-            return True
-        except (ValueError, OSError) as exc:
-            LOG.warning("MQTT input rejected on %s: %s", path, type(exc).__name__)
-            return False
+                    raise ValueError("topic")
+                return True
+            except (ValueError, OSError) as exc:
+                code = str(exc) if str(exc) in (
+                    "invalid-json", "source", "timestamp", "source-change", "age", "replay",
+                    "quality", "missing-quality", "unit", "schema", "value", "retained", "topic"
+                ) else "invalid"
+                self.rejections[(role or "other") + "-" + code] += 1
+                return changed
 
-    def publish_snapshot(self):
+    def _sensor_status(self, role, now):
+        stamp = self.observed.get(role)
+        return {"reason": self.reasons[role],
+                "observed_at": stamp.isoformat() if stamp else None,
+                "age_s": (now - stamp).total_seconds() if stamp else None,
+                "expires_at": (stamp + MAX_AGE).isoformat() if stamp else None}
+
+    def publish_snapshot(self, *, expiry_only=False):
         with self.lock:
-            now = datetime.now(timezone.utc)
+            now = self.clock()
+            expired = self._expire(now)
+            if expiry_only and not expired:
+                return
             decision = self.thermostat.evaluate(mode=self.mode, target=self.target,
                                                 room=self.room, outdoor=self.outdoor, now=now)
             states = {"climate/temperature": str(self.target), "climate/mode": self.mode,
@@ -78,7 +133,10 @@ class ControllerService:
                                              "simulated_demand": decision.demand,
                                              "reason": decision.reason,
                                              "simulated_flow_c": decision.requested_flow_c,
-                                             "pump_control": "native-only", "timestamp": now.isoformat()})}
+                                             "sensors": {r: self._sensor_status(r, now) for r in ROLES},
+                                             "rejections": dict(self.rejections),
+                                             "pump_control": "native-only", "timestamp": now.isoformat()},
+                                            allow_nan=False)}
             # Clearing retained temperature states prevents stale sensor data
             # from remaining an apparently valid Home Assistant measurement.
             states["climate/current_temperature"] = (
@@ -87,19 +145,31 @@ class ControllerService:
             states["weather/outdoor"] = (
                 str(self.outdoor.value_c) if self.outdoor is not None and self.outdoor.valid(now) else ""
             )
-        for key, val in states.items():
-            self.mqtt.publish(topic("state/" + key), val, qos=1, retain=True)
+            for key, val in states.items():
+                self.mqtt.publish(topic("state/" + key), val, qos=1, retain=True)
+        if expiry_only:
+            return
         # Batch 2: publish a complete typed snapshot, including explicit
         # unavailable/disabled entries. The observation time of the underlying
         # eBUS telegram is UNKNOWN; a successful cached read is not "live".
         # Never call the TCP diagnostic reader when enable_bus=false.
-        telemetry = capture(bus_enabled=self.settings.enable_bus, reader=read_diagnostic, now=now)
-        self.mqtt.publish(topic("state/boiler/telemetry"),
-                          json.dumps(telemetry, allow_nan=False), qos=1, retain=True)
-        # Keep the existing, unretained compatibility topic for old consumers;
-        # it is NOT a stream with verified physical measurement timestamps.
-        self.mqtt.publish(topic("state/boiler/diagnostics"),
-                          json.dumps(legacy_values(telemetry)), qos=0, retain=False)
+        telemetry = capture(bus_enabled=self.settings.enable_bus, reader=read_diagnostic, clock=self.clock)
+        with self.lock:
+            # Slow older batches must not overwrite newer retained diagnostics.
+            start = datetime.fromisoformat(telemetry["sampled_at"])
+            if self.last_batch_start is not None and start <= self.last_batch_start:
+                self.rejections["other-batch-replay"] += 1
+                return
+            self.last_batch_start = start
+            # Keep the original retained schema-1 topic, with the old flow target
+            # explicitly unavailable. Only the distinct schema-2 topic reports
+            # the unknown-reference boiler target value.
+            self.mqtt.publish(topic("state/boiler/telemetry"),
+                              json.dumps(legacy_schema1(telemetry), allow_nan=False), qos=1, retain=True)
+            self.mqtt.publish(topic("state/boiler/telemetry_v2"),
+                              json.dumps(telemetry, allow_nan=False), qos=1, retain=True)
+            self.mqtt.publish(topic("state/boiler/diagnostics"),
+                              json.dumps(legacy_values(telemetry), allow_nan=False), qos=0, retain=False)
 
 
 def main():
@@ -139,7 +209,7 @@ def main():
             if msg.payload == b"online":
                 announce_discovery(client)
             return
-        if service.handle(msg.topic, msg.payload.decode("utf-8", errors="replace"), retained=msg.retain):
+        if service.handle(msg.topic, msg.payload, retained=msg.retain):
             service.publish_snapshot()
 
     def on_disconnect(client, userdata, disconnect_flags, reason_code, properties):
@@ -152,9 +222,15 @@ def main():
     client.loop_start()
     LOG.warning("MONITOR-ONLY controller running: no boiler writes implemented")
     try:
+        next_poll = time.monotonic() + settings.poll_interval
         while True:
-            time.sleep(settings.poll_interval)
-            service.publish_snapshot()
+            time.sleep(1)
+            if time.monotonic() >= next_poll:
+                service.publish_snapshot()
+                next_poll = time.monotonic() + settings.poll_interval
+            else:
+                # Expiry clears retained scalars without triggering extra cache reads.
+                service.publish_snapshot(expiry_only=True)
     finally:
         client.publish(topic("availability"), "offline", qos=1, retain=True).wait_for_publish(timeout=2)
         client.disconnect()

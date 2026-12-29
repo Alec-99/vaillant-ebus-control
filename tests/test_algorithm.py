@@ -72,3 +72,16 @@ def test_pump_advice_never_actuates():
     assert pump_advice(PumpObservation(True, True, 43, 35), seconds_since_flame_off=0) == "heating"
     assert pump_advice(PumpObservation(False, False, 34, 34), seconds_since_flame_off=430) == "pump-already-off"
     assert pump_advice(PumpObservation(False, True, 43, 35), seconds_since_flame_off=500) == "postrun-active"
+
+
+def test_pair_skew_and_outdoor_expiry_reset():
+    t = Thermostat(Curve(ki=0.01))
+    for age in (-30, 600):
+        assert sample(5, age=age).valid(NOW)
+    for age in (-31, 601):
+        assert not sample(5, age=age).valid(NOW)
+    for age, expected in ((120, True), (121, False), (601, False)):
+        result = t.evaluate(mode="heat", target=21, room=sample(18), outdoor=sample(5, age=age), now=NOW)
+        assert result.demand is expected
+        if not expected:
+            assert result.requested_flow_c is None and t.integral == 0 and not t.last_heat_demand
