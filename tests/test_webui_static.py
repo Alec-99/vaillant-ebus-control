@@ -297,14 +297,20 @@ const good = {mqtt_connected:true, boiler_bus_enabled:true, controller_availabil
               sensor_status:{room:{age_s:19,reason:"ok",expires_at:"2026-12-01T10:09:41Z"}},
               telemetry_v2:{schema_version:2,bus_enabled:true,data_freshness_verified:false,sampled_at:"start",
                          completed_at:"end",measurements:{flow_actual_c:item}}};
-let data = good, refresh, expire, expireInput, confirmed = false, navigated = [];
+let data = good, refresh, expire, expireInput, confirmed = false, navigated = [], previewCalls = 0, previewWait;
 const context = {
   document:{readyState:"complete",getElementById:element}, AbortController,
   window:{setInterval(){},setTimeout(fn){refresh=fn;},confirm(){return confirmed;},location:{assign(path){navigated.push(path);}}},
   setTimeout(fn,ms){if(ms<3000)expireInput=fn; else if(ms!==4000)expire=fn;},clearTimeout(){},
   async fetch(path) {
     if (path === "api/v1/status" && !data) throw Error("offline");
-    return {ok:true,json:async()=>path==="api/v1/status"?data:{}};
+    if (path === "api/v1/raw-capture/decoded-preview") {
+      previewCalls++;
+      if (previewWait) await previewWait;
+    }
+    return {ok:true,json:async()=>path==="api/v1/status"?data:path==="api/v1/raw-capture/decoded-preview"?
+      {summary:{runtime_approved:false,physical_accuracy_verified:false,decoded_families:{Status01Evidence9:1},counts:{received_symbols:5}},
+       sample_current_file:[{family:"Status01Evidence9",native_receipt_end_local_unzoned:"test-time",fields:{flow_historical_c:{value:42,quality:"type_valid"}}}]}:{}};
   }
 };
 vm.runInNewContext(fs.readFileSync(process.argv[1],"utf8"), context);
@@ -315,13 +321,37 @@ const empty = () => assert.doesNotMatch(read("flow_actual_c"),/36\.25/);
   visible();
   assert.equal(element("raw-capture-card").hidden,true);
   assert.equal(element("raw-capture-download").disabled,true);
+  assert.equal(element("raw-decode-preview").disabled,true);
+  assert.equal(element("raw-decode-download").disabled,true);
   data={...good,raw_capture_opt_in:true}; await refresh();
   assert.equal(element("raw-capture-card").hidden,false);
   element("raw-capture-download").click(); assert.equal(navigated.length,0);
+  element("raw-decode-download").click(); assert.equal(navigated.length,0);
   confirmed=true; element("raw-capture-download").click();
-  assert.deepEqual(navigated,["api/v1/raw-capture/download"]);
+  element("raw-decode-download").click();
+  assert.deepEqual(navigated,["api/v1/raw-capture/download","api/v1/raw-capture/decoded"]);
+  assert.equal(element("raw-decode-result").hidden,true);
+  assert.equal(previewCalls,0);
+  confirmed=false;
+  await element("raw-decode-preview").click();
+  assert.equal(previewCalls,0);
+  confirmed=true;
+  await element("raw-decode-preview").click();
+  assert.equal(previewCalls,1);
+  assert.match(element("raw-decode-result").textContent,/flow_historical_c/);
+  assert.match(element("raw-decode-result").textContent,/geen actuele ketelwaarden/);
+  let resolvePreview;
+  previewWait=new Promise(resolve=>{resolvePreview=resolve;});
+  let pending=element("raw-decode-preview").click();
+  assert.equal(previewCalls,2);
+  assert.equal(element("raw-decode-preview").disabled,true);
+  await element("raw-decode-preview").click();
+  assert.equal(previewCalls,2);
   data=good; await refresh();
+  resolvePreview(); await pending; previewWait=undefined;
+  assert.equal(element("raw-decode-result").textContent,"");
   assert.equal(element("raw-capture-card").hidden,true);
+  assert.equal(element("raw-decode-result").hidden,true);
   assert.match(read("inputs"), /evaluation-time.*room.*19 s.*10:09:41Z/);
   assert.match(read("producer"), /online.*1 s.*4 s/);
   assert.match(read("snapshot-time"), /start.*end.*fysieke meettijd onbekend/);

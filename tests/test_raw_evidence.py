@@ -290,3 +290,84 @@ def test_launcher_enabled_uses_exact_readonly_args_after_guard(monkeypatch):
     mask.assert_called_once_with(0o077)
     args = launcher.build_args(settings, None)
     execve.assert_called_once_with(args[0], args, {'PATH': '/usr/bin'})
+
+
+def test_passive_decoder_ingress_preview_and_download(tmp_path, monkeypatch):
+    from test_passive_decoder import frame, native, wrap, STATUS01, STATUS02, DATETIME
+    folder = setup_directory(tmp_path, monkeypatch)
+    current = native(wrap(frame("Status01", STATUS01), frame("Status02", STATUS02),
+                          frame("DateTime", DATETIME), frame("Status01", STATUS01)))
+    old = native(wrap(frame("Status01", STATUS01)))
+    _file(folder, raw.CURRENT, current)
+    _file(folder, raw.PREVIOUS, old)
+    h = _handler(path="/api/v1/raw-capture/decoded")
+    h.do_GET()
+    h.send_response.assert_called_once_with(200)
+    h.send_header.assert_any_call("Content-Type", "application/json; charset=utf-8")
+    h.send_header.assert_any_call("Content-Disposition", 'attachment; filename="vaillant-ebus-decoded-preview.json"')
+    h.send_header.assert_any_call("Cache-Control", "no-store")
+    data = json.loads(h.wfile.getvalue())
+    assert len(data["records"]) == 5
+    assert data["summary"]["decoded_families"] == {"Status01Evidence9": 3, "Status02": 1, "DateTime": 1}
+    assert data["summary"]["runtime_approved"] is False
+    assert data["summary"]["physical_accuracy_verified"] is False
+    assert all(r["physical_sample_time"] is None and r["runtime_approved"] is False for r in data["records"])
+    assert data["records"][0]["fields"]["legacy_state_code"]["value"] == 1
+    assert data["records"][0]["ignored_uninterpreted_tail_bytes"] == 2
+    assert "pump" not in data["records"][0]["fields"]
+    h = _handler(path="/api/v1/raw-capture/decoded-preview")
+    h.do_GET()
+    h.send_response.assert_called_once_with(200)
+    assert not any(c.args[0] == "Content-Disposition" for c in h.send_header.call_args_list)
+    preview = json.loads(h.wfile.getvalue())
+    assert len(preview["sample_current_file"]) == 3
+    assert all(r["source_native_file"] == raw.CURRENT for r in preview["sample_current_file"])
+    assert preview["sample_current_file"][0] == data["records"][3]
+    assert preview["summary"] == data["summary"]
+    assert (folder / raw.CURRENT).read_bytes() == current
+    assert (folder / raw.PREVIOUS).read_bytes() == old
+
+
+def test_passive_decode_ingress_denies_before_any_file_access(monkeypatch):
+    import web_server
+    reader = Mock(side_effect=AssertionError("unexpected raw read"))
+    monkeypatch.setattr(web_server, "capture_archive", reader)
+    for endpoint in ("/api/v1/raw-capture/decoded", "/api/v1/raw-capture/decoded-preview"):
+        for bad, status in (
+            (_handler(path=endpoint, peer="127.0.0.1"), 403),
+            (_handler(path=endpoint, headers=_headers("system-users")), 403),
+            (_handler(path=endpoint, headers=_headers(None)), 403),
+            (_handler(path=endpoint, enabled=False), 404),
+            (_handler(path=endpoint + "?file=other"), 404),
+        ):
+            bad.do_GET()
+            bad.send_response.assert_called_once_with(status)
+        h = _handler(path=endpoint)
+        h.do_POST()
+        h.send_response.assert_called_once_with(405)
+        h = _handler(path=endpoint)
+        h.active_exports.acquire()
+        h.do_GET()
+        h.send_response.assert_called_once_with(429)
+    reader.assert_not_called()
+
+
+def test_passive_decode_ingress_fail_closed_on_tx_and_output_bound(tmp_path, monkeypatch):
+    import web_server
+    from test_passive_decoder import frame, native, wrap, STATUS01
+    folder = setup_directory(tmp_path, monkeypatch)
+    current = native(wrap(frame("Status01", STATUS01)))
+    path = _file(folder, raw.CURRENT, current)
+    _file(folder, raw.PREVIOUS, native(b"\xaa", sent=True))
+    for endpoint in ("/api/v1/raw-capture/decoded", "/api/v1/raw-capture/decoded-preview"):
+        h = _handler(path=endpoint)
+        h.do_GET()
+        h.send_response.assert_called_once_with(409)
+        assert "records" not in json.loads(h.wfile.getvalue())
+    (folder / raw.PREVIOUS).unlink()
+    monkeypatch.setattr(web_server, "MAX_DECODED_DOWNLOAD_BYTES", 1)
+    h = _handler(path="/api/v1/raw-capture/decoded")
+    h.do_GET()
+    h.send_response.assert_called_once_with(409)
+    assert path.read_bytes() == current
+    assert (folder / raw.CURRENT).exists()

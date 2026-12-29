@@ -25,6 +25,7 @@ from vaillant_control.supervisor import mqtt_broker
 from vaillant_control.telemetry import NAME_BY_REGISTER, decode, utc_now, validate_snapshot, legacy_schema1
 from vaillant_control.mqtt_api import MAX_PAYLOAD, parse_object, timestamp_utc, validate_runtime
 from vaillant_control.raw_evidence import admin_ingress, capture_archive
+from vaillant_control.passive_decoder import analyze as decode_capture
 
 LOG = logging.getLogger("vaillant-webui")
 WEB_ROOT = Path(__file__).resolve().parent / "webui"
@@ -40,6 +41,7 @@ STATIC = {
 INGRESS_PEERS = frozenset({"172.30.32.2"})
 MAX_MESSAGES = 200
 MAX_EVENTS = 80
+MAX_DECODED_DOWNLOAD_BYTES = 16 * 1024 * 1024
 PREFIX = "vaillant_ebus/v1/"
 STATE_SUFFIXES = frozenset({
     "availability", "state/runtime", "state/boiler/telemetry", "state/boiler/telemetry_v2",
@@ -291,7 +293,7 @@ class IngressHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         LOG.debug("%s %s", self.client_address[0], fmt % args)
 
-    def _headers(self, status, kind, size=None, attachment=False):
+    def _headers(self, status, kind, size=None, attachment=False, decoded_attachment=False):
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Cache-Control", "no-store")
@@ -306,6 +308,8 @@ class IngressHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(size))
         if attachment:
             self.send_header("Content-Disposition", 'attachment; filename="vaillant-ebus-raw-preview.zip"')
+        elif decoded_attachment:
+            self.send_header("Content-Disposition", 'attachment; filename="vaillant-ebus-decoded-preview.json"')
         self.end_headers()
 
     def _json(self, value, status=200):
@@ -324,10 +328,12 @@ class IngressHandler(BaseHTTPRequestHandler):
             return self._json({"error": "Ingress-only access"}, 403)
         parsed = urlsplit(self.path)
         path = parsed.path
-        if path == "/api/v1/raw-capture/download":
+        if path in ("/api/v1/raw-capture/download", "/api/v1/raw-capture/decoded",
+                    "/api/v1/raw-capture/decoded-preview"):
             if self.path != path:
                 return self._json({"error": "Not found"}, 404)
-            return self._raw_download()
+            return self._raw_download(decoded=path != "/api/v1/raw-capture/download",
+                                      preview=path == "/api/v1/raw-capture/decoded-preview")
         if path in STATIC:
             name, mime = STATIC[path]
             body = (self.root / name).read_bytes()
@@ -366,7 +372,7 @@ class IngressHandler(BaseHTTPRequestHandler):
             return self._stream(int(value))
         return self._json({"error": "Not found"}, 404)
 
-    def _raw_download(self):
+    def _raw_download(self, *, decoded=False, preview=False):
         if not admin_ingress(self.client_address[0], self.headers):
             return self._json({"error": "Administrator Ingress required"}, 403)
         if self.state.raw_capture is not True:
@@ -376,11 +382,28 @@ class IngressHandler(BaseHTTPRequestHandler):
         try:
             try:
                 body = capture_archive(enabled=True, authorized=True, snapshot_at=self.state.clock())
+                if decoded:
+                    summary, records = decode_capture(body, collect_records=True)
+                    if preview:
+                        # Current file only; no chronology across rotations is inferred.
+                        sample = {}
+                        for row in records:
+                            if row["source_native_file"] == "ebus-raw.log":
+                                sample[row["family"]] = row
+                        result = {"summary": summary, "sample_current_file": list(sample.values())}
+                    else:
+                        result = {"summary": summary, "records": records}
+                    body = json.dumps(result, ensure_ascii=False, allow_nan=False,
+                                      separators=(",", ":")).encode("utf-8")
+                    if len(body) > MAX_DECODED_DOWNLOAD_BYTES:
+                        raise ValueError("decoded export bound exceeded")
             except (OSError, ValueError, PermissionError):
-                return self._json({"error": "No stable bounded native log available; retry after a short capture"}, 409)
+                return self._json({"error": "No stable bounded passive decode available; capture or decoder refused"
+                                   if decoded else "No stable bounded native log available; retry after a short capture"}, 409)
             self.connection.settimeout(15)
             self.close_connection = True
-            self._headers(200, "application/zip", len(body), attachment=True)
+            self._headers(200, "application/json; charset=utf-8" if decoded else "application/zip",
+                          len(body), attachment=not decoded, decoded_attachment=decoded and not preview)
             self.wfile.write(body)
         except (ConnectionError, TimeoutError, OSError):
             self.close_connection = True

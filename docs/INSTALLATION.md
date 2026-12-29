@@ -59,3 +59,12 @@ Stop the new monitor app. If you had intentionally transferred adapter ownership
 - The UI has a separate offline HTML preview, which displays demonstration values, not live device telemetry.
 - No physical control API, native eBUS writes or general command shell exists.
 - Building the image from source may take time and require significant CPU/memory.
+
+## Optional passive decode preview (0.2.3)
+
+Follow the supervised native byte-log checklist above first. The release preserves the same disabled defaults, storage bounds, Ingress administrator requirement and rollback precautions as 0.2.2. Check saved options on upgrade; the existing thermostat remains in charge. Neither preview nor download is required for normal monitoring.
+
+1. During a short opted-in capture, open the raw eBUS card and click **Bekijk passieve decode**. Confirm that you want to view private historical observations. No requests are issued to the physical boiler.
+2. The current log's last accepted record per recognized family is shown alongside counts. Nulls, unknown fields and physical-accuracy flags are deliberate. A 409 means the stable snapshot or strict decoder was refused (including any sent-direction record). No partial decoded data is returned for archive-level refusal.
+3. Click **Download privé decode JSON** to save all accepted observations from a stable snapshot. Raw ZIP download is unchanged; independent requests may capture different native files or positions. Compare native-file digests, not just timestamps. Keep both files private.
+4. Disable raw capture when finished. Do not remove the proven thermostat or wire decoded values into automation.

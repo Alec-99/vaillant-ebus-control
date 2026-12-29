@@ -59,12 +59,54 @@
   }
 
   let expiryTimer;
+  let rawAllowed = false, rawPreviewEpoch = 0, rawPreviewPending = false;
   function rawCaptureState(enabled) {
     const card = $("raw-capture-card"), button = $("raw-capture-download"), note = $("raw-capture-state");
-    if (!card || !button || !note) return;
+    const preview = $("raw-decode-preview"), download = $("raw-decode-download"), result = $("raw-decode-result");
+    if (!card || !button || !note || !preview || !download || !result) return;
+    if (!enabled) {
+      rawPreviewEpoch++;
+      rawPreviewPending = false;
+      result.textContent = "";
+      result.hidden = true;
+    }
+    rawAllowed = enabled;
     card.hidden = !enabled;
     button.disabled = !enabled;
+    preview.disabled = !enabled || rawPreviewPending;
+    download.disabled = !enabled;
     note.textContent = "Opt-in geconfigureerd; opname en volledigheid niet bevestigd. Alleen beheerder kan downloaden.";
+  }
+
+  async function previewRawDecode() {
+    if (!rawAllowed || rawPreviewPending || !window.confirm("Bekijk privé historische decode? Niet geschikt voor regeling.")) return;
+    const run = ++rawPreviewEpoch, result = $("raw-decode-result");
+    rawPreviewPending = true;
+    $("raw-decode-preview").disabled = true;
+    result.textContent = "Opname lokaal decoderen…";
+    result.hidden = false;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 20000);
+    try {
+      const body = await GET("api/v1/raw-capture/decoded-preview", controller.signal);
+      if (run !== rawPreviewEpoch || !rawAllowed) return;
+      if (body?.summary?.runtime_approved !== false || body.summary.physical_accuracy_verified !== false ||
+          !Array.isArray(body.sample_current_file)) throw Error("Onbekend decoderresultaat");
+      result.textContent = "Historische observaties uit de huidige log; geen actuele ketelwaarden.\n" +
+        JSON.stringify({herkende_families: body.summary.decoded_families, aantallen: body.summary.counts,
+          laatste_record_per_familie_in_huidig_bestand: body.sample_current_file.map(row => ({
+            familie: row.family, lokale_ontvangsttijd: row.native_receipt_end_local_unzoned,
+            velden: row.fields
+          }))}, null, 2);
+    } catch (_) {
+      if (run === rawPreviewEpoch && rawAllowed) result.textContent = "Geen stabiele passieve decode beschikbaar of toegang geweigerd.";
+    } finally {
+      clearTimeout(timeout);
+      if (run === rawPreviewEpoch) {
+        rawPreviewPending = false;
+        $("raw-decode-preview").disabled = !rawAllowed;
+      }
+    }
   }
 
   function clearStatus() {
@@ -225,6 +267,13 @@
     if (rawButton) rawButton.addEventListener("click", () => {
       if (!rawButton.disabled && window.confirm("Download privé eBUS-bytegegevens? Bewaar ze lokaal en deel ze niet publiek.")) {
         window.location.assign("api/v1/raw-capture/download");
+      }
+    });
+    const decodePreview = $("raw-decode-preview"), decodeDownload = $("raw-decode-download");
+    if (decodePreview) decodePreview.addEventListener("click", previewRawDecode);
+    if (decodeDownload) decodeDownload.addEventListener("click", () => {
+      if (!decodeDownload.disabled && window.confirm("Download privé gedecodeerde eBUS-observaties? Bewaar lokaal en deel niet publiek.")) {
+        window.location.assign("api/v1/raw-capture/decoded");
       }
     });
     refreshStatus();

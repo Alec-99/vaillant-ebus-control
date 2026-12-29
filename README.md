@@ -1,6 +1,6 @@
 # Vaillant eBUS Monitor for Home Assistant
 
-> **Experimental, monitor-only Home Assistant app (v0.2.2).** No physical heating commands. Not yet validated on a production Home Assistant OS / Vaillant installation.
+> **Experimental, monitor-only Home Assistant app (v0.2.3).** No physical heating commands. Not yet validated on a production Home Assistant OS / Vaillant installation.
 
 An open-source Home Assistant add-on for reading cached diagnostics from Vaillant eBUS heating systems, viewing allowed MQTT status messages and exploring simulated thermostat and heating-curve strategies.
 
@@ -18,7 +18,7 @@ An open-source Home Assistant add-on for reading cached diagnostics from Vaillan
 
 ## Safety first
 
-| Capability | v0.2.2 |
+| Capability | v0.2.3 |
 | --- | --- |
 | View MQTT diagnostic status through Ingress | Yes, if broker available |
 | Run heating-curve simulations | Yes, **demo only** |
@@ -32,6 +32,10 @@ An open-source Home Assistant add-on for reading cached diagnostics from Vaillan
 **Defaults: `enable_bus: false`, `raw_capture: false`.** Installing with defaults does not connect to any eBUS adapter. It still communicates with the Home Assistant MQTT broker, publishes simulated statuses / discovery and can persist simulated setpoints. To connect an adapter later, ensure your previous ebusd instance is stopped first; never connect two instances to the same physical adapter. Continue using your existing thermostat.
 
 Cached measurements may be **old**: the original eBUS telegram timestamp is not available, and quality is intentionally marked `cache_unverified`. The add-on must not be used to make safety-critical or autonomous boiler decisions.
+
+## Passive decode (0.2.3 preview)
+
+When the existing supervised raw-capture option is explicitly enabled, an administrator can use **Bekijk passieve decode** to inspect historical decoded observations from the current log or **Download privé decode JSON** to export all supported complete observations plus quality counts. This decodes a bounded stable snapshot locally and on demand; no additional eBUS telegrams, MQTT publication, field activation, model inference or cloud upload. Only three exact source layouts are recognized: Status01Evidence9, Status02 and DateTime. Unknown bytes or types stay unknown; the final two Status01 bytes are not interpreted. Source clocks are not physical observation times. This preview is not a new live sensor or a control feature. Keep the existing thermostat and capture disabled by default.
 
 ## Monitor data changes (0.2.2 preview)
 
