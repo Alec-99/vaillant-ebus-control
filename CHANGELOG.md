@@ -2,6 +2,16 @@
 
 All public versions are curated from reviewed changes in the maintainer's private development source. Private research logs and intermediate commits are not mirrored.
 
+## 0.2.2 — Monitor data quality and migration preview
+
+- Treat fault, missing, replayed and expired sensor readings conservatively; the room/outdoor demand is simulation only and requires a fresh, valid pair.
+- Validate known cache reply status tokens and distinguish query time from unknown physical observation time.
+- Keep telemetry schema 1 and existing MQTT field names; the old `flow_target_c` is intentionally null/unavailable rather than a falsely identified target. Add parallel schema 2 with `boiler_target_c` and an explicitly unknown reference, and aligned read-only Ingress status.
+- Clear or suppress stale producer status and values; maintain bounded debugger history without treating it as live measurement.
+- Add strict structured input validation and migration/recovery regressions. Existing passive decoder, adapter launcher, default bus-disabled configuration and monitor-only boundaries are unchanged.
+
+**Experimental:** previous publishers must supply valid recent timestamps, stable source and explicit `quality: "ok"`; legacy consumers must handle null target values. See the [migration and rollback checklist](docs/INSTALLATION.md#upgrade-to-022-preview). The raw passive-capture/parameter-discovery research is not part of this preview. Local pure tests are separate from Home Assistant image installation, actual broker/adapter compatibility or field acceptance; those gates remain outstanding.
+
 ## 0.2.1 — Passive ebusd startup correction
 
 - Fixed startup of the bundled ebusd in strict read-only mode: the prior image used an HTTPS configuration source incompatible with passive startup without scanning.

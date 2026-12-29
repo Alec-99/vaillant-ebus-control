@@ -16,14 +16,14 @@ def test_mode_only_heat_or_off():
 
 
 def test_sensor_contract_and_timestamp():
-    s = parse_room_or_outdoor('{"value_c":20.5,"observed_at":"2026-10-30T12:00:00Z","source":"sensor.room"}', "room")
+    s = parse_room_or_outdoor('{"value_c":20.5,"observed_at":"2026-10-30T12:00:00Z","source":"sensor.room","quality":"ok"}', "room")
     assert s.value_c == 20.5 and s.observed_at.tzinfo is not None
 
 
 def test_sensor_rejects_invalid():
-    for bad in ("not-json", "{}", '{"value_c": -60.44, "observed_at":"2026-10-30T12:00:00Z","source":"cutoff"}',
-                '{"value_c": true, "observed_at":"2026-10-30T12:00:00Z","source":"test"}',
-                '{"value_c":20,"observed_at":"2026-10-30T12:00:00","source":"test"}'):
+    for bad in ("not-json", "{}", '{"value_c": -60.44, "observed_at":"2026-10-30T12:00:00Z","source":"cutoff","quality":"ok"}',
+                '{"value_c": true, "observed_at":"2026-10-30T12:00:00Z","source":"test","quality":"ok"}',
+                '{"value_c":20,"observed_at":"2026-10-30T12:00:00","source":"test","quality":"ok"}'):
         with pytest.raises(ValueError): parse_room_or_outdoor(bad, "room")
 
 
@@ -42,3 +42,23 @@ def test_sensor_quality_must_be_ok():
             "source": "sensor.unavailable",
             "quality": "error"
         }), "room")
+
+
+def test_strict_bounded_sensor_envelope():
+    good = {"source": "fixture", "value_c": 0, "observed_at": "2026-10-30T12:00:00Z", "quality": "ok"}
+    malformed = [b'\xff', b'{}' + b' ' * 8191, b'null', b'[]', b'1', b'true', b'"ok"',
+                 b'{"a":1,"a":2}', b'{"a":"\\ud800"}', b'[' * 2000 + b']' * 2000,
+                 b'{"a":' * 10 + b'0' + b'}' * 10, b'{"n":' + b'9' * 4000 + b'}']
+    for number in ("NaN", "Infinity", "-Infinity", "1e999"):
+        malformed.append(json.dumps(good).replace('"value_c": 0', '"value_c": ' + number))
+    for delta in ({"quality": None}, {"value_c": True}, {"unit": "F"}, {"source": " "},
+                  {"source": "x\n"}, {"observed_at": "2026-10-30T12:00:00"},
+                  {"observed_at": "0001-01-01T00:00:00+02:00"}, {"extra": 0}):
+        malformed.append(json.dumps(good | delta))
+    malformed.append(json.dumps({k: v for k, v in good.items() if k != "quality"}))
+    for bad in malformed:
+        with pytest.raises(ValueError):
+            parse_room_or_outdoor(bad, "room")
+        assert parse_room_or_outdoor(json.dumps(good).encode(), "outdoor").value_c == 0
+    with pytest.raises(ValueError):
+        parse_room_or_outdoor(json.dumps(good), "other")

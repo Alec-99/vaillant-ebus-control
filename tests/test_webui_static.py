@@ -271,3 +271,77 @@ def test_batch3_frontend_has_live_ingress_adapter_but_offline_mock_remains_isola
         assert "new EventSource(" not in code
     for forbidden in ("mqtt.publish(", "eval(", "localStorage."):
         assert forbidden not in live
+
+
+def test_ingress_status_transitions_in_memory():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node required for the in-memory Ingress view")
+    code = r"""
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const fs = require("node:fs");
+const elements = new Map();
+const element = id => {
+  if (!elements.has(id)) elements.set(id, {textContent:""});
+  return elements.get(id);
+};
+const read = id => element("live-" + id).textContent;
+const item = {value:36.25, unit:"°C", quality:"cache_unverified", observed_at:null,
+              read_at:"query-time", freshness_verified:false};
+const good = {mqtt_connected:true, boiler_bus_enabled:true, controller_availability:"online",
+              producer_ready:true, received_age_s:{runtime:1,telemetry:2,availability:3},
+              produced_age_s:{runtime:4,telemetry:5}, max_age_s:60, cache_result:"partial", cache_value_count:1,
+              runtime:{timestamp:"evaluation-time",reason:"mode-off"},
+              status_at:"2026-12-01T10:00:00Z",
+              sensor_status:{room:{age_s:19,reason:"ok",expires_at:"2026-12-01T10:09:41Z"}},
+              telemetry_v2:{schema_version:2,bus_enabled:true,data_freshness_verified:false,sampled_at:"start",
+                         completed_at:"end",measurements:{flow_actual_c:item}}};
+let data = good, refresh, expire, expireInput;
+const context = {
+  document:{readyState:"complete",getElementById:element}, AbortController,
+  window:{setInterval(){},setTimeout(fn){refresh=fn;}},
+  setTimeout(fn,ms){if(ms<3000)expireInput=fn; else if(ms!==4000)expire=fn;},clearTimeout(){},
+  async fetch(path) {
+    if (path === "api/v1/status" && !data) throw Error("offline");
+    return {ok:true,json:async()=>path==="api/v1/status"?data:{}};
+  }
+};
+vm.runInNewContext(fs.readFileSync(process.argv[1],"utf8"), context);
+const visible = () => assert.match(read("flow_actual_c"),/36\.25 °C · cache_unverified.*query-time/);
+const empty = () => assert.doesNotMatch(read("flow_actual_c"),/36\.25/);
+(async()=>{
+  await new Promise(resolve=>setImmediate(resolve));
+  visible();
+  assert.match(read("inputs"), /evaluation-time.*room.*19 s.*10:09:41Z/);
+  assert.match(read("producer"), /online.*1 s.*4 s/);
+  assert.match(read("snapshot-time"), /start.*end.*fysieke meettijd onbekend/);
+  expire(); empty();
+  data={...good, sensor_status:{room:{age_s:598,reason:"ok",expires_at:"2026-12-01T10:00:02Z"}}};
+  await refresh();
+  assert.match(read("inputs"), /evaluation-time/);
+  expireInput();
+  assert.doesNotMatch(read("inputs"), /evaluation-time/);
+  visible();
+  data={...good, produced_age_s:{runtime:1,telemetry:58}};
+  await refresh();
+  visible();
+  expireInput();
+  empty();
+  assert.match(read("inputs"), /evaluation-time/);
+  assert.match(read("connection"), /MQTT verbonden/);
+  for(const delta of [{mqtt_connected:false},{controller_availability:"offline"},
+      {producer_ready:false},{telemetry_v2:null,telemetry:{schema_version:1,bus_enabled:true,
+          data_freshness_verified:false,measurements:{flow_actual_c:item}}},
+      {produced_age_s:{runtime:1,telemetry:61}},
+      {boiler_bus_enabled:false},null]){
+    data=good; await refresh(); visible();
+    data=delta && {...good,...delta}; await refresh(); empty();
+    if(delta?.boiler_bus_enabled===false) assert.doesNotMatch(read("snapshot-time"), /start|opgevraagd/);
+  }
+  data=good; await refresh(); visible();
+  item.quality="invalid"; item.reason="sensor-circuit";
+  await refresh(); empty(); assert.match(read("flow_actual_c"),/sensor-circuit/);
+})().catch(err=>{console.error(err);process.exitCode=1;});
+"""
+    subprocess.run([node, "-e", code, str(WEB / "live_adapter.js")], check=True, timeout=15)

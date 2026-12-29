@@ -2,7 +2,7 @@
 
 These are proposed milestones, **not promises or deployment schedules**. Detailed device logs and private investigation notes are deliberately excluded.
 
-## Current — v0.2.1 experimental monitor
+## Current — v0.2.2 experimental monitor preview
 
 - [x] Combined read-only Home Assistant add-on source and pinned ebusd build
 - [x] Fix passive startup with a pinned local BAI decoder and mock enhanced adapter CI validation
@@ -11,11 +11,13 @@ These are proposed milestones, **not promises or deployment schedules**. Detaile
 - [x] Bounded MQTT status debugging and allowlisted read-only terminal
 - [x] Offline simulation download, Docker mock-Supervisor integration smoke test
 - [x] Public privacy/secret scanning and curated release process
+- [x] Monitor data quality, schema-1 compatibility projection and schema-2 preview
+- [ ] Validate the 0.2.2 image build and HA publisher/consumer migration without enabling the bus
 
 ## Next — installation and quality
 
 - [x] Basic Ingress / Supervisor startup checked on a Home Assistant installation with **bus disabled**
-- [ ] Validate the new 0.2.1 passive ebusd startup on Home Assistant with a real adapter (no active writes)
+- [ ] Validate the inherited 0.2.1 passive ebusd startup on Home Assistant with a real adapter (no active writes)
 - [ ] Validate MQTT topic compatibility with an existing ebusd installation
 - [ ] Confirm passive BAI profile decoding, actual device compatibility and source timestamps where possible
 - [ ] Review accessibility, keyboard navigation, mobile layouts and failure-state UX

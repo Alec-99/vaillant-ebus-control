@@ -87,7 +87,7 @@ def test_bounded_allowlist_does_not_leak_credentials_commands_or_other_topics():
     assert state.snapshot()["messages"] == []
     state.ingest("vaillant_ebus/v1/state/runtime", b'{"controller":"monitor","write_enabled":false}')
     state.ingest("vaillant_ebus/v1/availability", b"online", 1, True)
-    assert state.status()["runtime"]["write_enabled"] is False
+    assert state.status()["runtime"] is None  # incomplete, disconnected
     assert state.status()["controller_availability"] == "online"
     assert state.snapshot()["messages"][1]["retained"] is True
 
@@ -125,7 +125,7 @@ def test_rest_status_diagnostics_and_mqtt_are_not_published_as_live_physical():
         assert status["mqtt_connected"] is True
         assert status["write_enabled"] is False
         assert status["boiler_bus_enabled"] is False
-        assert status["telemetry"]["measurements"]["return_actual_c"]["quality"] == "cache_unverified"
+        assert status["telemetry_v2"] is None  # disabled, history only
         assert status["boiler_measurement_freshness_verified"] is False
         code, _, data = get(port, "/api/v1/diagnostics")
         assert code == 200 and json.loads(data)["freshness_verified"] is False
@@ -191,3 +191,167 @@ def test_sse_stream_reports_only_allowlisted_messages():
             assert any('"topic":"ebusd/bai/FlowTemp"' in line for line in lines)
         finally:
             client.close()
+
+
+def _messages(now, enabled=True, raw="32;ok"):
+    from unittest.mock import MagicMock, patch
+    from main import ControllerService
+    from vaillant_control.settings import Settings
+    with patch("main.load_intent", return_value=("heat", 21)), patch("main.read_diagnostic", return_value=raw):
+        app = ControllerService(Settings(enable_bus=enabled), None, clock=lambda: now)
+        app.mqtt = MagicMock()
+        app.publish_snapshot()
+    return {c.args[0].split("/")[-1]: c.args[1].encode() for c in app.mqtt.publish.call_args_list}
+
+
+def test_bridge_readiness_silence_replay_and_recovery():
+    from datetime import datetime, timezone, timedelta
+    from vaillant_control.mqtt_api import topic
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    state = ReadOnlyState(True, clock=lambda: now)
+    runtime, batch = topic("state/runtime"), topic("state/boiler/telemetry_v2")
+    state.set_connected(True)
+    state.ingest(topic("availability"), b"online", retained=True)
+    first = _messages(now)
+    for path, key in ((runtime, "runtime"), (batch, "telemetry_v2")):
+        state.ingest(path, first[key], retained=True)
+    assert not state.status()["producer_ready"] and state.status()["telemetry_v2"] is None
+    state.ingest(runtime, first["runtime"])
+    state.ingest(batch, first["telemetry_v2"])
+    status = state.status()
+    assert status["producer_ready"] and status["decoder_ready"] is None
+    assert status["cache_result"] == "partial"
+    assert status["telemetry_v2"]["measurements"]["flow_actual_c"]["value"] == 32
+    now += timedelta(seconds=2)
+    failed = _messages(now, raw="ERR: not available")
+    state.ingest(batch, failed["telemetry_v2"])
+    now += timedelta(seconds=1)
+    state.ingest(batch, first["telemetry_v2"])
+    state.ingest("ebusd/bai/FlowTemp", b"31;ok")
+    status = state.status()
+    assert status["cache_result"] == "unavailable"
+    assert status["received_age_s"]["runtime"] == 3 and status["received_age_s"]["telemetry"] == 1
+    assert status["rejections"]["telemetry-replay"] == 1
+    now += timedelta(seconds=58)
+    state.ingest("ebusd/bai/WP", b"on")
+    assert state.status()["telemetry_v2"] is state.status()["runtime"] is None
+    assert not state.status()["producer_ready"]
+    for disconnect in (False, True):
+        now += timedelta(seconds=1)
+        valid = _messages(now)
+        state.ingest(runtime, valid["runtime"])
+        state.ingest(batch, valid["telemetry_v2"])
+        assert state.status()["telemetry_v2"] and state.status()["producer_ready"]
+        if disconnect:
+            state.set_connected(False)
+        else:
+            state.ingest(topic("availability"), b"offline")
+        assert state.status()["runtime"] is state.status()["telemetry_v2"] is None
+        state.set_connected(True)
+        state.ingest(topic("availability"), b"online")
+        assert not state.status()["producer_ready"]
+    disabled = ReadOnlyState(False, clock=lambda: now)
+    disabled.set_connected(True)
+    disabled.ingest(topic("availability"), b"online")
+    disabled.ingest(runtime, _messages(now, False)["runtime"])
+    disabled.ingest(batch, first["telemetry_v2"], retained=True)
+    disabled.ingest(batch, valid["telemetry_v2"])
+    assert disabled.status()["producer_ready"] and disabled.status()["telemetry_v2"] is None
+    assert disabled.status()["cache_result"] == "disabled"
+
+
+def test_strict_bridge_serialization_and_next_valid_message():
+    from datetime import datetime, timezone, timedelta
+    from vaillant_control.mqtt_api import topic
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    state = ReadOnlyState(True, clock=lambda: now)
+    runtime, batch = topic("state/runtime"), topic("state/boiler/telemetry_v2")
+    state.set_connected(True)
+    state.ingest(topic("availability"), b"online")
+    bad = [b'null', b'[]', b'false', b'1', b'{}', b'\xff', b'{"x":1e999}', b'{"x":NaN}',
+           b'{"x":Infinity}', b'{"x":"\\ud800"}', b' ' * 8193, b'[' * 2000 + b']' * 2000]
+    for payload in bad:
+        for path in (runtime, batch):
+            state.ingest(path, payload)
+        assert state.status()["runtime"] is state.status()["telemetry_v2"] is None
+        for value in (state.status(), state.snapshot()):
+            json.dumps(value, allow_nan=False, ensure_ascii=False).encode()
+        now += timedelta(seconds=1)
+        good = _messages(now)
+        state.ingest(runtime, good["runtime"])
+        state.ingest(batch, good["telemetry_v2"])
+        assert state.status()["producer_ready"] and state.status()["telemetry_v2"]
+    now += timedelta(seconds=1)
+    good = _messages(now)
+    for field, invalid in (("quality", "disabled"), ("value", True), ("unit", "K"), ("raw_status", "circuit"),
+                           ("freshness_verified", True), ("observed_at", now.isoformat()), ("value", 37)):
+        data = json.loads(good["telemetry_v2"])
+        data["measurements"]["flow_actual_c"][field] = invalid
+        before = state.rejections["telemetry-invalid"]
+        state.ingest(batch, json.dumps(data).encode())
+        assert state.rejections["telemetry-invalid"] == before + 1 and state.status()["telemetry_v2"] is None
+    data = json.loads(good["runtime"])
+    data["write_enabled"] = True
+    state.ingest(runtime, json.dumps(data).encode())
+    assert state.status()["runtime"] is None
+
+
+def test_terminal_disabled_restrictions_in_memory():
+    from unittest.mock import Mock
+    reader = Mock(side_effect=AssertionError("forbidden"))
+    state = ReadOnlyState()
+    for cmd in ("read -f bai FlowTemp", "read -c bai SetMode", "read -c bai FlowTemp;id",
+                "write -c bai WP on", "read -c bai FlowTemp\nwrite"):
+        with pytest.raises(ValueError):
+            terminal_command(cmd, state, reader)
+    assert terminal_command("read -c bai FlowTemp", state, reader)["kind"] == "unavailable"
+    reader.assert_not_called()
+
+
+def test_runtime_expiry_during_silence():
+    from datetime import datetime, timezone, timedelta
+    from vaillant_control.mqtt_api import topic
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    state = ReadOnlyState(False, clock=lambda: now)
+    state.set_connected(True)
+    state.ingest(topic("availability"), b"online")
+    runtime = json.loads(_messages(now, False)["runtime"])
+    runtime.update(simulated_demand=True, simulated_flow_c=40, reason="simulated-heat-request")
+    for item in runtime["sensors"].values():
+        item.update(reason="ok", age_s=599, observed_at=(now - timedelta(seconds=599)).isoformat(),
+                    expires_at=(now + timedelta(seconds=1)).isoformat())
+    state.ingest(topic("state/runtime"), json.dumps(runtime).encode())
+    assert state.status()["runtime"]["simulated_demand"]
+    now += timedelta(seconds=2)
+    status = state.status()
+    assert status["producer_ready"] and status["runtime"] is None
+    assert status["sensor_status"]["room"]["reason"] == "expired"
+    assert status["sensor_status"]["room"]["age_s"] == 601
+
+
+def test_schema1_history_cannot_refresh_or_override_schema2_status():
+    from datetime import datetime, timezone, timedelta
+    from vaillant_control.mqtt_api import topic
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    runtime, legacy, batch = (topic("state/runtime"), topic("state/boiler/telemetry"),
+                              topic("state/boiler/telemetry_v2"))
+    state = ReadOnlyState(True, clock=lambda: now)
+    state.set_connected(True)
+    state.ingest(topic("availability"), b"online")
+    messages = _messages(now)
+    state.ingest(runtime, messages["runtime"])
+    state.ingest(legacy, messages["telemetry"])
+    assert state.status()["telemetry"] is state.status()["telemetry_v2"] is None
+    state.ingest(batch, messages["telemetry_v2"])
+    status = state.status()
+    assert status["telemetry"]["schema_version"] == 1
+    assert status["telemetry_v2"]["schema_version"] == 2
+    assert status["telemetry"]["measurements"]["flow_target_c"]["value"] is None
+    assert status["telemetry_v2"]["measurements"]["boiler_target_c"]["value"] == 32
+    now += timedelta(seconds=59)
+    state.ingest(legacy, _messages(now)["telemetry"])
+    assert state.status()["received_age_s"]["telemetry"] == 59
+    now += timedelta(seconds=2)
+    assert state.status()["telemetry"] is state.status()["telemetry_v2"] is None
+    assert state.ingest(legacy, messages["telemetry"], retained=True)
+    assert state.status()["telemetry_v2"] is None
